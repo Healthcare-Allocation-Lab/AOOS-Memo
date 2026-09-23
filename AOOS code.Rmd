@@ -1,0 +1,2189 @@
+---
+title: "AOOS Research Letter -- Analysis Code (distilled)"
+author: "Jennifer Hu"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+
+
+```{r setup, message=FALSE}
+library(haven)      # read_sas()
+library(dplyr)
+library(lubridate)
+library(tidyr)
+library(ggplot2)
+library(purrr)
+library(scales)      
+library(gridExtra)   
+library(kableExtra)  
+```
+
+## 0. Constants
+
+```{r constants}
+
+data_dir <- "/Volumes/F901"
+
+ptr_files <- c(
+  "2021" = file.path(data_dir, "ptr_ki_20210101_20211231_pub.sas7bdat"),
+  "2022" = file.path(data_dir, "ptr_ki_20220101_20221231_pub.sas7bdat"),
+  "2023" = file.path(data_dir, "ptr_ki_20230101_20231231_pub.sas7bdat"),
+  "2024" = file.path(data_dir, "ptr_ki_20240101_20241231_pub.sas7bdat"),
+  "2025" = file.path(data_dir, "ptr_ki_20250101_20251231_pub.sas7bdat")
+)
+
+tx_file <- file.path(data_dir, "tx_ki.sas7bdat")  # SRTR kidney transplant file
+
+tx_date_col  <- "REC_TX_DT"
+tx_join_keys <- c("DONOR_ID", "PX_ID")
+
+ptr_files_by_organ <- list(
+  ki = ptr_files,
+  li = c(
+    "2021" = file.path(data_dir, "ptr_li_20210101_20211231_pub.sas7bdat"),
+    "2022" = file.path(data_dir, "ptr_li_20220101_20221231_pub.sas7bdat"),
+    "2023" = file.path(data_dir, "ptr_li_20230101_20231231_pub.sas7bdat"),
+    "2024" = file.path(data_dir, "ptr_li_20240101_20241231_pub.sas7bdat"),
+    "2025" = file.path(data_dir, "ptr_li_20250101_20251231_pub.sas7bdat")
+  ),
+  hr = c(
+    "2021" = file.path(data_dir, "ptr_hr_20210101_20211231_pub.sas7bdat"),
+    "2022" = file.path(data_dir, "ptr_hr_20220101_20221231_pub.sas7bdat"),
+    "2023" = file.path(data_dir, "ptr_hr_20230101_20231231_pub.sas7bdat"),
+    "2024" = file.path(data_dir, "ptr_hr_20240101_20241231_pub.sas7bdat"),
+    "2025" = file.path(data_dir, "ptr_hr_20250101_20251231_pub.sas7bdat")
+  ),
+  lu = c(
+    "2021" = file.path(data_dir, "ptr_lu_20210101_20211231_pub.sas7bdat"),
+    "2022" = file.path(data_dir, "ptr_lu_20220101_20221231_pub.sas7bdat"),
+    "2023" = file.path(data_dir, "ptr_lu_20230101_20231231_pub.sas7bdat"),
+    "2024" = file.path(data_dir, "ptr_lu_20240101_20241231_pub.sas7bdat"),
+    "2025" = file.path(data_dir, "ptr_lu_20250101_20251231_pub.sas7bdat")
+  )
+)
+organ_labels <- c(ki = "Kidney", li = "Liver", hr = "Heart", lu = "Lung")
+
+AOOS_BYPASS_CODES <- c(861, 862, 863, 887, 799)
+
+cutpoint <- as.Date("2025-08-05")  # Aug 5, 2025 OPTN "Follow the Match Run" memo
+
+
+ANALYSIS_START_DATE <- as.Date("2022-01-01")
+
+
+PLOT_START_DATE <- as.Date("2022-01-01")
+PLOT_END_DATE   <- as.Date("2025-12-31")
+```
+
+## 1.
+
+```{r load-ptr-data}
+needed_cols <- c(
+  "MATCH_ID", "MATCH_SUBMIT_DT", "DONOR_ID", "PTR_ROW_ORDER",
+  "PTR_SEQUENCE_NUM", "PX_ID", "PTR_OFFER_ACPT", "PTR_ORG_PLACED",
+  "PTR_PRIME_OPO_REFUSAL_ID"
+)
+
+resolve_cols <- function(path, wanted) {
+  actual <- names(read_sas(path, n_max = 0))
+  matched <- actual[toupper(actual) %in% wanted]
+  missing <- setdiff(wanted, toupper(matched))
+  if (length(missing) > 0) {
+    warning(sprintf("%s: could not find column(s) %s -- check the file's actual column names.",
+                     basename(path), paste(missing, collapse = ", ")))
+  }
+  matched
+}
+
+CACHE_DIR <- file.path(data_dir, "aoos_cache")
+dir.create(CACHE_DIR, showWarnings = FALSE)
+
+FORCE_RELOAD <- c(ki = FALSE, li = FALSE, hr = FALSE, lu = FALSE)
+
+load_ptr_organ <- function(organ_key, organ_files, needed_cols, cache_dir, force_reload = FALSE) {
+
+
+  legacy_ki_names <- TRUE
+  cache_paths <- if (organ_key == "ki" && legacy_ki_names) {
+    list(
+      accepted    = file.path(cache_dir, "accepted.rds"),
+      refusal_map = file.path(cache_dir, "refusal_map.rds"),
+      match_all   = file.path(cache_dir, "match_all.rds")
+    )
+  } else {
+    list(
+      accepted    = file.path(cache_dir, sprintf("accepted_%s.rds", organ_key)),
+      refusal_map = file.path(cache_dir, sprintf("refusal_map_%s.rds", organ_key)),
+      match_all   = file.path(cache_dir, sprintf("match_all_%s.rds", organ_key))
+    )
+  }
+
+  if (!force_reload && all(file.exists(unlist(cache_paths)))) {
+
+    message(sprintf("[%s] Cache found -- loading accepted/refusal_map/match_all from disk.", organ_key))
+    return(list(
+      accepted    = readRDS(cache_paths$accepted),
+      refusal_map = readRDS(cache_paths$refusal_map),
+      match_all   = readRDS(cache_paths$match_all)
+    ))
+  }
+
+  message(sprintf("[%s] No cache found (or force_reload = TRUE) -- reading raw PTR files.", organ_key))
+  accepted_list    <- list()
+  refusal_map_list <- list()
+  match_all_list   <- list()
+
+  for (yr in names(organ_files)) {
+    path <- organ_files[[yr]]
+
+  
+    year_cache_path <- file.path(cache_dir, sprintf("yearcache_%s_%s.rds", organ_key, yr))
+    if (file.exists(year_cache_path)) {
+      message(sprintf("[%s] %s already cached -- skipping raw file, loading from disk.", organ_key, yr))
+      yr_pieces <- readRDS(year_cache_path)
+      accepted_list[[yr]]    <- yr_pieces$accepted
+      refusal_map_list[[yr]] <- yr_pieces$refusal_map
+      match_all_list[[yr]]   <- yr_pieces$match_all
+      next
+    }
+
+    cols_to_read <- resolve_cols(path, needed_cols)
+
+    df <- read_sas(path, col_select = all_of(cols_to_read))
+    names(df) <- toupper(names(df))
+    df$MATCH_SUBMIT_DT <- as.POSIXct(df$MATCH_SUBMIT_DT)
+
+    message(sprintf("[%s] Loaded %s: %s rows (%s columns)",
+                     organ_key, basename(path), format(nrow(df), big.mark = ","), ncol(df)))
+
+
+    accepted_list[[yr]] <- df %>%
+      filter(PTR_OFFER_ACPT == "Y") %>%
+      arrange(PTR_ROW_ORDER) %>%
+      distinct(MATCH_ID, PTR_ORG_PLACED, .keep_all = TRUE) %>%
+      mutate(source_year = yr)
+
+  
+    refusal_map_list[[yr]] <- df %>%
+      select(MATCH_ID, PTR_SEQUENCE_NUM, PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT)
+
+  
+    match_all_list[[yr]] <- df %>% distinct(MATCH_ID, PTR_ORG_PLACED, MATCH_SUBMIT_DT, DONOR_ID)
+
+    rm(df); gc(full = TRUE)
+
+
+    saveRDS(
+      list(accepted = accepted_list[[yr]], refusal_map = refusal_map_list[[yr]], match_all = match_all_list[[yr]]),
+      year_cache_path
+    )
+  }
+
+  accepted <- bind_rows(accepted_list) %>%
+    arrange(PTR_ROW_ORDER) %>%
+    distinct(MATCH_ID, PTR_ORG_PLACED, .keep_all = TRUE)  # dedupe year-boundary overlap
+
+  refusal_map <- bind_rows(refusal_map_list) %>%
+    distinct(MATCH_ID, PTR_SEQUENCE_NUM, PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT)
+
+  match_all <- bind_rows(match_all_list) %>% distinct(MATCH_ID, PTR_ORG_PLACED, .keep_all = TRUE)
+
+  saveRDS(accepted, cache_paths$accepted)
+  saveRDS(refusal_map, cache_paths$refusal_map)
+  saveRDS(match_all, cache_paths$match_all)
+
+  list(accepted = accepted, refusal_map = refusal_map, match_all = match_all)
+}
+
+
+ptr_data <- lapply(names(ptr_files_by_organ), function(o) {
+  force_this_organ <- if (o %in% names(FORCE_RELOAD)) unname(FORCE_RELOAD[[o]]) else FALSE
+  load_ptr_organ(o, ptr_files_by_organ[[o]], needed_cols, CACHE_DIR, force_this_organ)
+})
+names(ptr_data) <- names(ptr_files_by_organ)
+
+accepted    <- ptr_data$ki$accepted
+refusal_map <- ptr_data$ki$refusal_map
+match_all   <- ptr_data$ki$match_all
+```
+
+## 1b. Diagnostic 
+
+```{r refusal-map-completeness-check}
+check_refusal_map_completeness <- function(organ_key, cache_dir) {
+  year_cache_files <- list.files(
+    cache_dir,
+    pattern = sprintf("^yearcache_%s_[0-9]{4}\\.rds$", organ_key),
+    full.names = TRUE
+  )
+
+  year_counts <- map_dfr(year_cache_files, function(f) {
+    yr_pieces <- readRDS(f)
+    tibble(
+      file = basename(f),
+      mtime = file.info(f)$mtime,
+      n_refusal_map_rows = nrow(yr_pieces$refusal_map)
+    )
+  })
+
+  combined_path <- if (organ_key == "ki") {
+    file.path(cache_dir, "refusal_map.rds")
+  } else {
+    file.path(cache_dir, sprintf("refusal_map_%s.rds", organ_key))
+  }
+
+  year_counts %>%
+    mutate(
+      organ = organ_labels[[organ_key]],
+      combined_file = combined_path,
+      combined_file_mtime = if (file.exists(combined_path)) file.info(combined_path)$mtime else as.POSIXct(NA),
+      combined_file_n_rows = nrow(ptr_data[[organ_key]]$refusal_map)
+    )
+}
+
+refusal_map_year_detail <- map_dfr(names(organ_labels), check_refusal_map_completeness, cache_dir = CACHE_DIR)
+
+
+refusal_map_completeness_summary <- refusal_map_year_detail %>%
+  group_by(organ, combined_file, combined_file_mtime, combined_file_n_rows) %>%
+  summarise(
+    n_year_cache_files = n(),
+    sum_of_year_refusal_map_rows = sum(n_refusal_map_rows),
+    newest_year_cache_mtime = max(mtime),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    missing_rows = sum_of_year_refusal_map_rows - combined_file_n_rows,
+    pct_missing = missing_rows / sum_of_year_refusal_map_rows * 100
+  )
+
+print(refusal_map_completeness_summary, width = Inf)
+
+
+refusal_map_year_detail %>%
+  filter(organ == "Kidney") %>%
+  arrange(file) %>%
+  print(width = Inf)
+```
+
+
+
+## 1c.
+```{r raw-vs-year-cache-mtime}
+raw_vs_year_cache_mtime <- map_dfr(names(organ_labels), function(organ_key) {
+  imap_dfr(ptr_files_by_organ[[organ_key]], function(raw_path, yr) {
+    year_cache_path <- file.path(CACHE_DIR, sprintf("yearcache_%s_%s.rds", organ_key, yr))
+    tibble(
+      organ = organ_labels[[organ_key]],
+      year = yr,
+      raw_file = basename(raw_path),
+      raw_file_mtime = if (file.exists(raw_path)) file.info(raw_path)$mtime else as.POSIXct(NA),
+      year_cache_mtime = if (file.exists(year_cache_path)) file.info(year_cache_path)$mtime else as.POSIXct(NA)
+    )
+  })
+}) %>%
+  mutate(raw_file_newer_than_cache = raw_file_mtime > year_cache_mtime)
+
+print(raw_vs_year_cache_mtime, width = Inf, n = Inf)
+```
+
+
+
+## 3. 
+
+
+```{r aoos-flag-hrsa}
+
+build_accepted_hrsa <- function(accepted_df, refusal_map_df, bypass_codes) {
+  hrsa_upstream_flags <- accepted_df %>%
+    select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM) %>%
+    inner_join(refusal_map_df, by = "MATCH_ID", relationship = "many-to-many") %>%
+    filter(PTR_SEQUENCE_NUM < accepted_seq) %>%
+    group_by(MATCH_ID, PTR_ORG_PLACED) %>%
+    summarise(aoos_flag_hrsa = any(PTR_PRIME_OPO_REFUSAL_ID %in% bypass_codes), .groups = "drop")
+
+  accepted_df %>%
+    left_join(hrsa_upstream_flags, by = c("MATCH_ID", "PTR_ORG_PLACED")) %>%
+    mutate(
+      aoos_flag_hrsa = replace_na(aoos_flag_hrsa, FALSE),
+      alloc_month = floor_date(as.Date(MATCH_SUBMIT_DT), "month")
+    ) %>%
+    filter(alloc_month >= as.Date("2021-01-01"), alloc_month <= as.Date("2025-12-31"))
+}
+
+accepted_hrsa <- build_accepted_hrsa(accepted, refusal_map, AOOS_BYPASS_CODES)
+
+
+realized_keys <- realized %>% distinct(MATCH_ID, PTR_ORG_PLACED) %>% mutate(was_transplanted = TRUE)
+
+transplants_hrsa <- accepted_hrsa %>%
+  left_join(realized_keys, by = c("MATCH_ID", "PTR_ORG_PLACED")) %>%
+  mutate(was_transplanted = replace_na(was_transplanted, FALSE)) %>%
+  filter(was_transplanted)
+
+
+accepted_hrsa_by_organ <- lapply(names(ptr_data), function(o) {
+  build_accepted_hrsa(ptr_data[[o]]$accepted, ptr_data[[o]]$refusal_map, AOOS_BYPASS_CODES)
+})
+names(accepted_hrsa_by_organ) <- names(ptr_data)
+```
+
+## 4. Monthly summary 
+
+```{r monthly-summary}
+monthly <- realized %>%
+  group_by(tx_month) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  arrange(tx_month) %>%
+  mutate(
+    last_full_year = max(as.integer(names(ptr_files))),
+    partial_boundary_month = tx_month == min(tx_month) | year(tx_month) > last_full_year
+  ) %>%
+  select(-last_full_year)
+
+monthly_clean <- monthly %>% filter(!partial_boundary_month)
+```
+
+## 5. Figure 1a -- 90-day rolling mean sequence number at acceptance (national)
+
+```{r rolling-seq-functions}
+ROLLING_WINDOW <- 90
+MIN_N_PER_ROLLING_WINDOW <- 15  # suppress a day if its trailing window has too few transplants
+
+realized_daily_base <- realized %>% mutate(tx_date = .data[[tx_date_col]])
+
+
+PTR_EXTRACT_START <- as.Date(paste0(min(as.integer(names(ptr_files))), "-01-01"))
+LATEST_MATCH_DATE <- max(match_all$MATCH_SUBMIT_DT, na.rm = TRUE)
+TRUSTED_LAG_DAYS <- 14
+
+realized_daily_base <- realized_daily_base %>%
+  filter(tx_date >= PTR_EXTRACT_START, tx_date <= LATEST_MATCH_DATE + TRUSTED_LAG_DAYS)
+
+rolling_date_range <- seq(min(realized_daily_base$tx_date), max(realized_daily_base$tx_date), by = "day")
+
+
+build_daily_calendar <- function(df, date_range) {
+  daily <- df %>% group_by(tx_date) %>% summarise(sum_seq = sum(PTR_SEQUENCE_NUM), n = n(), .groups = "drop")
+  tibble(tx_date = date_range) %>%
+    left_join(daily, by = "tx_date") %>%
+    mutate(sum_seq = replace_na(sum_seq, 0), n = replace_na(n, 0)) %>%
+    arrange(tx_date)
+}
+
+rolling_seq_one_window <- function(daily_full, seq_vals_sorted, window) {
+  cum_sum_seq <- c(0, cumsum(daily_full$sum_seq))
+  cum_n       <- c(0, cumsum(daily_full$n))
+  n_days <- nrow(daily_full)
+  lag_idx <- pmax(seq_len(n_days) - window, 0)
+
+  win_sum <- cum_sum_seq[seq_len(n_days) + 1] - cum_sum_seq[lag_idx + 1]
+  win_n   <- cum_n[seq_len(n_days) + 1]       - cum_n[lag_idx + 1]
+
+  median_seq <- vapply(seq_len(n_days), function(i) {
+    lo <- cum_n[lag_idx[i] + 1] + 1
+    hi <- cum_n[i + 1]
+    if (hi < lo) return(NA_real_)
+    median(seq_vals_sorted[lo:hi])
+  }, numeric(1))
+
+  tibble(
+    tx_date = daily_full$tx_date, window = window, n = win_n,
+    mean_seq = if_else(win_n > 0, win_sum / win_n, NA_real_),
+    median_seq = median_seq,
+    partial_window = seq_len(n_days) < window
+  )
+}
+
+rolling_seq_all_windows <- function(df, date_range, windows = ROLLING_WINDOW) {
+  df <- df %>% arrange(tx_date)
+  daily_full <- build_daily_calendar(df, date_range)
+  bind_rows(lapply(windows, rolling_seq_one_window, daily_full = daily_full, seq_vals_sorted = df$PTR_SEQUENCE_NUM))
+}
+```
+
+```{r fig-mean-seq-90day}
+rolling_seq_national <- rolling_seq_all_windows(realized_daily_base, rolling_date_range) %>%
+  filter(!partial_window, n >= MIN_N_PER_ROLLING_WINDOW)
+
+seq_90day_national <- rolling_seq_national %>%
+  filter(tx_date >= PLOT_START_DATE, tx_date <= PLOT_END_DATE) %>%
+  transmute(date = tx_date, mean_seq)
+
+p_mean_seq_90day <- ggplot(seq_90day_national, aes(x = date, y = mean_seq)) +
+  geom_line(color = "#5B8FC7", linewidth = 1.1) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 4.3, color = "#1A1A1A", fontface = "bold") +
+  labs(title = "Mean Sequence Number at Acceptance", x = NULL, y = "Mean sequence number") +
+  theme_minimal(base_size = 18) +
+  theme(plot.title = element_text(face = "bold", size = 20, hjust = 0.5))
+
+ggsave(file.path(data_dir, "mean_seq_90day_rolling.png"), p_mean_seq_90day, width = 14, height = 6, dpi = 300)
+print(p_mean_seq_90day)
+```
+
+## 6. 90-day rolling AOOS rate among kidney accepted offers (national)
+
+
+```{r rolling-aoos-functions}
+accepted_hrsa_daily_base <- accepted_hrsa %>%
+  mutate(alloc_date = as.Date(MATCH_SUBMIT_DT)) %>%
+  filter(alloc_date >= PTR_EXTRACT_START, alloc_date <= LATEST_MATCH_DATE)
+
+aoos_rolling_date_range <- seq(min(accepted_hrsa_daily_base$alloc_date),
+                                max(accepted_hrsa_daily_base$alloc_date), by = "day")
+
+build_daily_calendar_aoos <- function(df, date_range) {
+  daily <- df %>% group_by(alloc_date) %>% summarise(sum_flag = sum(aoos_flag_hrsa), n = n(), .groups = "drop")
+  tibble(alloc_date = date_range) %>%
+    left_join(daily, by = "alloc_date") %>%
+    mutate(sum_flag = replace_na(sum_flag, 0), n = replace_na(n, 0)) %>%
+    arrange(alloc_date)
+}
+
+rolling_aoos_one_window <- function(daily_full, window) {
+  cum_sum_flag <- c(0, cumsum(daily_full$sum_flag))
+  cum_n        <- c(0, cumsum(daily_full$n))
+  n_days <- nrow(daily_full)
+  lag_idx <- pmax(seq_len(n_days) - window, 0)
+
+  win_sum <- cum_sum_flag[seq_len(n_days) + 1] - cum_sum_flag[lag_idx + 1]
+  win_n   <- cum_n[seq_len(n_days) + 1]        - cum_n[lag_idx + 1]
+
+  tibble(
+    alloc_date = daily_full$alloc_date, window = window, n = win_n,
+    aoos_rate = if_else(win_n > 0, win_sum / win_n, NA_real_),
+    partial_window = seq_len(n_days) < window
+  )
+}
+
+rolling_aoos_all_windows <- function(df, date_range, windows = ROLLING_WINDOW) {
+  df <- df %>% arrange(alloc_date)
+  daily_full <- build_daily_calendar_aoos(df, date_range)
+  bind_rows(lapply(windows, rolling_aoos_one_window, daily_full = daily_full))
+}
+```
+
+```{r fig-aoos-rate-90day}
+rolling_aoos_national <- rolling_aoos_all_windows(accepted_hrsa_daily_base, aoos_rolling_date_range) %>%
+  filter(!partial_window, n >= MIN_N_PER_ROLLING_WINDOW)
+
+# Excludes 2021 (AOOS bypass codes weren't reliably coded that year).
+rolling_aoos_national_clipped <- rolling_aoos_national %>%
+  filter(alloc_date >= ANALYSIS_START_DATE) %>%
+  transmute(date = alloc_date, hrsa_aoos_rate = aoos_rate, n_aoos = n)
+
+aoos_rate_90day_national <- rolling_aoos_national_clipped %>%
+  filter(date >= PLOT_START_DATE, date <= PLOT_END_DATE)
+
+p_aoos_rate_90day <- ggplot(aoos_rate_90day_national, aes(x = date, y = hrsa_aoos_rate)) +
+  geom_line(color = "#1f4e79", linewidth = 1.1) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 4.3, color = "#1A1A1A", fontface = "bold") +
+  labs(title = "AOOS Rate Among Kidney Accepted Offers", subtitle = "90-day rolling window",
+       x = NULL, y = "AOOS rate") +
+  theme_minimal(base_size = 18) +
+  theme(plot.title = element_text(face = "bold", size = 20, hjust = 0.5))
+
+ggsave(file.path(data_dir, "aoos_rate_90day_rolling.png"), p_aoos_rate_90day, width = 12, height = 6, dpi = 300)
+print(p_aoos_rate_90day)
+```
+
+## 7. Spearman correlation 
+
+
+
+```{r spearman-correlation}
+
+seq_input_accepted <- accepted_hrsa_daily_base %>%
+  transmute(tx_date = alloc_date, PTR_SEQUENCE_NUM = PTR_SEQUENCE_NUM)
+
+rolling_seq_accepted <- rolling_seq_all_windows(seq_input_accepted, aoos_rolling_date_range) %>%
+  filter(!partial_window, n >= MIN_N_PER_ROLLING_WINDOW)
+
+rolling_seq_national_clipped <- rolling_seq_accepted %>%
+  filter(tx_date >= ANALYSIS_START_DATE, tx_date <= PLOT_END_DATE) %>%
+  transmute(date = tx_date, mean_seq, n_seq = n)
+
+rolling_joint <- inner_join(rolling_seq_national_clipped, rolling_aoos_national_clipped, by = "date") %>%
+  mutate(hrsa_announce_flag = if_else(date >= cutpoint, "Post-memo", "Pre-memo")) %>%
+  arrange(date)
+
+cor_by_period <- rolling_joint %>%
+  group_by(hrsa_announce_flag) %>%
+  summarise(
+    n_days = n(),
+    spearman_rho = suppressWarnings(cor(mean_seq, hrsa_aoos_rate, method = "spearman", use = "complete.obs")),
+    .groups = "drop"
+  )
+
+print(cor_by_period)
+
+rho_pre_90  <- cor_by_period %>% filter(hrsa_announce_flag == "Pre-memo")  %>% pull(spearman_rho)
+rho_post_90 <- cor_by_period %>% filter(hrsa_announce_flag == "Post-memo") %>% pull(spearman_rho)
+rho_label <- sprintf("Spearman ρ   —   Pre-memo: %.3f     Post-memo: %.3f", rho_pre_90, rho_post_90)
+cat(sprintf("\nSpearman rho: %.3f pre-memo, %.3f post-memo.\n", rho_pre_90, rho_post_90))
+```
+
+Combined, standardized version of Figure 1 
+
+```{r fig-combined-standardized}
+# Interrupted time series models (fit once here, reused below in Section 7b
+# for the PI-facing slope-change/level-change tables) -- same rolling_joint
+# data used for the Spearman correlation above, standardized (z-scored) so
+# the two outcomes share a common scale.
+its_df <- rolling_joint %>%
+  arrange(date) %>%
+  mutate(
+    time_idx = as.numeric(date - min(date)),
+    cutpoint_idx = as.numeric(cutpoint - min(date)),
+    post = as.integer(date >= cutpoint),
+    time_since_cutpoint = pmax(time_idx - cutpoint_idx, 0),
+    mean_seq_z = as.numeric(scale(mean_seq)),
+    aoos_rate_z = as.numeric(scale(hrsa_aoos_rate))
+  )
+
+fit_its <- function(outcome_col, df) {
+  f <- reformulate(c("time_idx", "post", "time_since_cutpoint"), response = outcome_col)
+  lm(f, data = df)
+}
+
+its_seq_z  <- fit_its("mean_seq_z",  its_df)
+its_aoos_z <- fit_its("aoos_rate_z", its_df)
+
+plot_df_poster <- rolling_joint %>%
+  mutate(
+    `Mean sequence #` = as.numeric(scale(mean_seq)),
+    `AOOS rate` = as.numeric(scale(hrsa_aoos_rate))
+  ) %>%
+  select(date, `Mean sequence #`, `AOOS rate`) %>%
+  pivot_longer(-date, names_to = "series", values_to = "z")
+
+
+its_fitted <- its_df %>%
+  transmute(
+    date,
+    post,
+    `Mean sequence #` = fitted(its_seq_z),
+    `AOOS rate` = fitted(its_aoos_z)
+  ) %>%
+  pivot_longer(c(`Mean sequence #`, `AOOS rate`), names_to = "series", values_to = "z")
+
+
+its_caption <- sprintf(
+  "Interrupted time series, slope change at memo (per month, z-scored): Mean sequence # %.3f (p = %s); AOOS rate %.3f (p = %s)",
+  coef(its_seq_z)["time_since_cutpoint"] * 30,
+  formatC(summary(its_seq_z)$coefficients["time_since_cutpoint", "Pr(>|t|)"], format = "e", digits = 2),
+  coef(its_aoos_z)["time_since_cutpoint"] * 30,
+  formatC(summary(its_aoos_z)$coefficients["time_since_cutpoint", "Pr(>|t|)"], format = "e", digits = 2)
+)
+cat("For the figure legend --", its_caption, "\n")
+
+
+its_fitted_seq_pts <- its_fitted %>%
+  filter(series == "Mean sequence #") %>%
+  group_by(post) %>%
+  filter(date == min(date) | date == max(date)) %>%
+  ungroup()
+its_fitted_aoos_pts <- its_fitted %>%
+  filter(series == "AOOS rate") %>%
+  group_by(post) %>%
+  filter(date == min(date) | date == max(date)) %>%
+  ungroup()
+
+p_rolling_corr_90 <- ggplot(plot_df_poster, aes(x = date, y = z, color = series)) +
+  geom_line(linewidth = 0.7, alpha = 0.75) +
+  geom_line(data = its_fitted_seq_pts, aes(x = date, y = z, group = post),
+            color = "#5B8FC7", linewidth = 1.0, inherit.aes = FALSE) +
+  geom_line(data = its_fitted_aoos_pts, aes(x = date, y = z, group = post),
+            color = "#BF100F", linewidth = 1.0, inherit.aes = FALSE) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 4.3, color = "#1A1A1A", fontface = "bold") +
+  scale_color_manual(values = c("Mean sequence #" = "#5B8FC7", "AOOS rate" = "#BF100F")) +
+  labs(title = "Mean Sequence Number vs. AOOS Rate Among Kidney Accepted Offers",
+       x = NULL, y = "Standardized value (z-score)", color = NULL) +
+  theme_minimal(base_size = 18) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold", size = 20, hjust = 0.5),
+    legend.text = element_text(size = 13),
+    axis.title.y = element_text(size = 14)
+  )
+
+ggsave(file.path(data_dir, "rolling_correlation_seq_vs_aoos_rate_90day.png"), p_rolling_corr_90, width = 12, height = 6.8, dpi = 300)
+print(p_rolling_corr_90)
+```
+
+## 7b. Interrupted time series 
+
+```{r interrupted-time-series}
+
+its_slope_change <- function(model, label) {
+  co <- summary(model)$coefficients
+  ci <- confint(model, "time_since_cutpoint", level = 0.95)
+  b1 <- co["time_idx", "Estimate"]
+  b3 <- co["time_since_cutpoint", "Estimate"]
+  tibble(
+    outcome = label,
+    pre_memo_slope_per_day = b1,
+    slope_change_per_day = b3,
+    post_memo_slope_per_day = b1 + b3,
+    slope_change_ci_low_per_day = ci[1],
+    slope_change_ci_high_per_day = ci[2],
+    t_value = co["time_since_cutpoint", "t value"],
+    p_value = co["time_since_cutpoint", "Pr(>|t|)"]
+  )
+}
+
+its_slope_summary_z <- bind_rows(
+  its_slope_change(its_seq_z,  "Mean sequence number (z-scored)"),
+  its_slope_change(its_aoos_z, "AOOS rate (z-scored)")
+)
+
+its_slope_table <- its_slope_summary_z %>%
+  transmute(
+    `ITS Outcome` = outcome,
+    `Pre-memo trend (per month)`  = round(pre_memo_slope_per_day * 30, 3),
+    `Post-memo trend (per month)` = round(post_memo_slope_per_day * 30, 3),
+    `Trend change (per month)`    = round(slope_change_per_day * 30, 3),
+    `95% CI`                      = sprintf("[%.3f, %.3f]", slope_change_ci_low_per_day * 30, slope_change_ci_high_per_day * 30),
+    p                             = formatC(p_value, format = "e", digits = 2)
+  )
+
+knitr::kable(
+  its_slope_table,
+  align = c("l", "r", "r", "r", "r", "r"),
+  caption = "Interrupted time series: change in trend at the OPTN memo (z-scored units, scaled to a 30-day/monthly rate)"
+)
+
+
+its_level_change <- function(model, label) {
+  co <- summary(model)$coefficients
+  tibble(
+    outcome = label,
+    level_change = co["post", "Estimate"],
+    se = co["post", "Std. Error"],
+    t_value = co["post", "t value"],
+    p_value = co["post", "Pr(>|t|)"]
+  )
+}
+
+its_summary_z <- bind_rows(
+  its_level_change(its_seq_z,  "Mean sequence number (z-scored)"),
+  its_level_change(its_aoos_z, "AOOS rate (z-scored)")
+)
+
+level_change_ratio <- its_summary_z$level_change[its_summary_z$outcome == "AOOS rate (z-scored)"] /
+  its_summary_z$level_change[its_summary_z$outcome == "Mean sequence number (z-scored)"]
+
+its_level_table <- its_summary_z %>%
+  transmute(
+    Outcome = outcome,
+    `Level change (z-score)` = round(level_change, 3),
+    SE = round(se, 4),
+    t = round(t_value, 1),
+    p = formatC(p_value, format = "e", digits = 2)
+  )
+
+knitr::kable(
+  its_level_table,
+  align = c("l", "r", "r", "r", "r"),
+  caption = sprintf(
+    "Interrupted time series: level change (b2) at the OPTN memo (z-scored units). Ratio, AOOS rate / mean sequence number: %.2f.",
+    level_change_ratio
+  )
+)
+
+cat(sprintf(
+  "\nNote: mean sequence number's level change is NOT statistically significant (p = %s), so the ratio above should be read with caution -- it divides by an estimate that isn't distinguishable from zero. The slope-change table above is the more reliable comparison for mean sequence number specifically.\n",
+  formatC(its_summary_z$p_value[its_summary_z$outcome == "Mean sequence number (z-scored)"], format = "e", digits = 2)
+))
+
+
+save_table_png <- function(df, title, filename, digit_cols_right = TRUE) {
+  tbl_grob <- gridExtra::tableGrob(
+    df, rows = NULL,
+    theme = gridExtra::ttheme_default(
+      core = list(fg_params = list(hjust = if (digit_cols_right) 1 else 0, x = if (digit_cols_right) 0.95 else 0.05)),
+      colhead = list(fg_params = list(fontface = "bold"))
+    )
+  )
+  title_grob <- grid::textGrob(title, gp = grid::gpar(fontsize = 13, fontface = "bold"))
+  combined <- gridExtra::arrangeGrob(tbl_grob, top = title_grob)
+
+  table_width_in  <- grid::convertWidth(gtable::gtable_width(tbl_grob), "in", valueOnly = TRUE)
+  table_height_in <- grid::convertHeight(gtable::gtable_height(tbl_grob), "in", valueOnly = TRUE)
+  title_height_in <- grid::convertHeight(grid::grobHeight(title_grob), "in", valueOnly = TRUE)
+
+  ggsave(file.path(data_dir, filename), combined,
+         width = table_width_in + 0.6,
+         height = table_height_in + title_height_in + 0.6,
+         dpi = 300, bg = "white")
+}
+
+save_table_png(
+  its_slope_table,
+  "Interrupted Time Series: Slope Change at the OPTN Memo\n(z-scored units, per 30-day/monthly rate)",
+  "its_slope_change_table.png"
+)
+
+save_table_png(
+  its_level_table,
+  sprintf(
+    "Interrupted Time Series: Level Change at the OPTN Memo (z-scored units)\nRatio, AOOS rate / mean sequence number: %.2f",
+    level_change_ratio
+  ),
+  "its_level_change_table.png"
+)
+
+
+slope_tbl_grob_combined <- gridExtra::tableGrob(
+  its_slope_table, rows = NULL,
+  theme = gridExtra::ttheme_default(
+    core = list(fg_params = list(hjust = 1, x = 0.95)),
+    colhead = list(fg_params = list(fontface = "bold"))
+  )
+)
+plot_grob_combined <- ggplot2::ggplotGrob(p_rolling_corr_90)
+
+combined_plot_height_in <- 6.8
+table_width_in_combined  <- grid::convertWidth(gtable::gtable_width(slope_tbl_grob_combined), "in", valueOnly = TRUE)
+combined_table_height_in <- grid::convertHeight(gtable::gtable_height(slope_tbl_grob_combined), "in", valueOnly = TRUE)
+combined_plot_width_in <- max(12, table_width_in_combined + 0.6)
+
+combined_fig_table <- gridExtra::arrangeGrob(
+  plot_grob_combined, slope_tbl_grob_combined,
+  ncol = 1,
+  widths = grid::unit(combined_plot_width_in, "in"),
+  heights = grid::unit(c(combined_plot_height_in, combined_table_height_in + 0.4), "in")
+)
+
+ggsave(file.path(data_dir, "fig_combined_with_its_slope_table.png"), combined_fig_table,
+       width = combined_plot_width_in,
+       height = combined_plot_height_in + combined_table_height_in + 0.4,
+       dpi = 300, bg = "white")
+
+```
+
+
+## 8. Table 1 -- Frequency of AOOS, pre- vs. post-memo
+
+Aug 5-Dec 31, 2024 vs. Aug 5-Dec 31, 2025.
+
+```{r table1-build}
+# All national transplants, restricted to non-boundary months.
+total_tx_base <- realized %>%
+  filter(tx_month %in% monthly_clean$tx_month) %>%
+  mutate(tx_date = .data[[tx_date_col]])
+
+# For each AOOS-flagged transplant, how many upstream candidates were
+# specifically skipped via one of the 5 AOOS bypass codes.
+skip_severity <- total_tx_base %>%
+  filter(aoos_flag_upstream) %>%
+  select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM, tx_month, tx_date) %>%
+  inner_join(refusal_map, by = "MATCH_ID", relationship = "many-to-many") %>%
+  filter(PTR_SEQUENCE_NUM < accepted_seq) %>%
+  group_by(MATCH_ID, PTR_ORG_PLACED, tx_month, tx_date) %>%
+  summarise(
+    n_upstream = n(),
+    n_bypass_upstream = sum(PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES),
+    .groups = "drop"
+  )
+
+# Total AOOS-code skips / total transplants, for an arbitrary date range.
+aoos_skip_rate_period <- function(start_date, end_date, label) {
+  n_total <- total_tx_base %>% filter(tx_date >= start_date, tx_date <= end_date) %>% nrow()
+  total_aoos_skips <- skip_severity %>%
+    filter(tx_date >= start_date, tx_date <= end_date) %>%
+    pull(n_bypass_upstream) %>% sum()
+  tibble(period = label, n_total_transplants = n_total, total_aoos_skips = total_aoos_skips,
+         aoos_skips_per_transplant = total_aoos_skips / n_total)
+}
+
+# % of transplants themselves flagged AOOS
+aoos_transplant_rate_period <- function(start_date, end_date) {
+  df <- transplants_hrsa %>%
+    filter(as.Date(MATCH_SUBMIT_DT) >= start_date, as.Date(MATCH_SUBMIT_DT) <= end_date)
+  tibble(n_total = nrow(df), aoos_rate = mean(df$aoos_flag_hrsa, na.rm = TRUE))
+}
+
+yoy_period_totals <- function(start_date, end_date, label) {
+  n_total <- total_tx_base %>% filter(tx_date >= start_date, tx_date <= end_date) %>% nrow()
+  total_skips <- skip_severity %>%
+    filter(tx_date >= start_date, tx_date <= end_date) %>%
+    pull(n_bypass_upstream) %>% sum()
+  tibble(period = label, n_total = n_total, total_skips = total_skips,
+         skips_per_transplant = total_skips / n_total)
+}
+
+yoy_summary <- bind_rows(
+  yoy_period_totals(as.Date("2024-08-05"), as.Date("2024-12-31"), "Aug 5-Dec 31, 2024"),
+  yoy_period_totals(as.Date("2025-08-05"), as.Date("2025-12-31"), "Aug 5-Dec 31, 2025")
+)
+
+n_total_2024 <- yoy_summary$n_total[yoy_summary$period == "Aug 5-Dec 31, 2024"]
+n_total_2025 <- yoy_summary$n_total[yoy_summary$period == "Aug 5-Dec 31, 2025"]
+rate_2024    <- yoy_summary$skips_per_transplant[yoy_summary$period == "Aug 5-Dec 31, 2024"]
+rate_2025    <- yoy_summary$skips_per_transplant[yoy_summary$period == "Aug 5-Dec 31, 2025"]
+
+aoos_rate_2024_yoy <- aoos_transplant_rate_period(as.Date("2024-08-05"), as.Date("2024-12-31"))
+aoos_rate_2025_yoy <- aoos_transplant_rate_period(as.Date("2025-08-05"), as.Date("2025-12-31"))
+aoos_rate_pre_yoy  <- aoos_rate_2024_yoy$aoos_rate
+aoos_rate_post_yoy <- aoos_rate_2025_yoy$aoos_rate
+
+# Calendar-month buckets (Aug 5-31, Sep, Oct, Nov, Dec), one year apart
+yoy_month_buckets <- tibble(
+  bucket     = c("Aug 5-31", "Sep", "Oct", "Nov", "Dec"),
+  pre_start  = as.Date(c("2024-08-05", "2024-09-01", "2024-10-01", "2024-11-01", "2024-12-01")),
+  pre_end    = as.Date(c("2024-08-31", "2024-09-30", "2024-10-31", "2024-11-30", "2024-12-31")),
+  post_start = as.Date(c("2025-08-05", "2025-09-01", "2025-10-01", "2025-11-01", "2025-12-01")),
+  post_end   = as.Date(c("2025-08-31", "2025-09-30", "2025-10-31", "2025-11-30", "2025-12-31"))
+)
+
+# Est. reduction in AOOS TRANSPLANTS, post-memo (month-matched).
+aoos_rate_month_matched <- pmap_dfr(yoy_month_buckets, function(bucket, pre_start, pre_end, post_start, post_end) {
+  pre  <- aoos_transplant_rate_period(pre_start,  pre_end)
+  post <- aoos_transplant_rate_period(post_start, post_end)
+  tibble(bucket = bucket, aoos_transplants_avoided_month = (pre$aoos_rate - post$aoos_rate) * post$n_total)
+})
+est_reduction_aoos_transplants <- sum(aoos_rate_month_matched$aoos_transplants_avoided_month)
+
+# Est. fewer CANDIDATES skipped via AOOS, post-memo (month-matched).
+yoy_month_matched_benefit <- pmap_dfr(yoy_month_buckets, function(bucket, pre_start, pre_end, post_start, post_end) {
+  pre  <- aoos_skip_rate_period(pre_start,  pre_end,  paste0(bucket, " (pre)"))
+  post <- aoos_skip_rate_period(post_start, post_end, paste0(bucket, " (post)"))
+  tibble(bucket = bucket,
+         candidates_spared_month = (pre$aoos_skips_per_transplant - post$aoos_skips_per_transplant) * post$n_total_transplants)
+})
+candidates_spared_yoy_monthmatched <- sum(yoy_month_matched_benefit$candidates_spared_month)
+```
+
+```{r table1-output}
+table_rows_yoy <- tibble(
+  label = c(
+    "Total No. of Kidney Transplants",
+    "AOOS Rate",
+    "Avg. No. of AOOS Skips per Transplant",
+    "Est. Fewer Candidates Skipped via AOOS Post-Memo",
+    "Est. No. of Prevented AOOS Transplants Post-Memo"
+  ),
+  pre_memo = c(
+    format(n_total_2024, big.mark = ","),
+    sprintf("%.1f%%", aoos_rate_pre_yoy * 100),
+    sprintf("%.2f", rate_2024),
+    "—", "—"
+  ),
+  post_memo = c(
+    format(n_total_2025, big.mark = ","),
+    sprintf("%.1f%%", aoos_rate_post_yoy * 100),
+    sprintf("%.2f", rate_2025),
+    format(round(candidates_spared_yoy_monthmatched), big.mark = ","),
+    format(round(est_reduction_aoos_transplants), big.mark = ",")
+  )
+)
+
+cat("\n--- Table 1. Frequency of AOOS, Pre- vs. Post-Memo ---\n")
+print(table_rows_yoy)
+```
+
+## 9. Multi-organ AOOS rate 
+
+
+```{r multi-organ-aoos-rate}
+
+compute_national_rolling_aoos_rate <- function(accepted_hrsa_df, organ_years,
+                                                window = ROLLING_WINDOW,
+                                                min_n = MIN_N_PER_ROLLING_WINDOW) {
+  daily_base <- accepted_hrsa_df %>% mutate(alloc_date = as.Date(MATCH_SUBMIT_DT))
+
+  extract_start <- as.Date(paste0(min(as.integer(organ_years)), "-01-01"))
+  latest_date    <- max(daily_base$alloc_date, na.rm = TRUE)
+  daily_base <- daily_base %>% filter(alloc_date >= extract_start, alloc_date <= latest_date)
+
+  date_range <- seq(min(daily_base$alloc_date), max(daily_base$alloc_date), by = "day")
+
+  rolling_aoos_all_windows(daily_base, date_range, windows = window) %>%
+    filter(!partial_window, n >= min_n)
+}
+
+rolling_aoos_multi_organ <- map_dfr(names(accepted_hrsa_by_organ), function(o) {
+  compute_national_rolling_aoos_rate(
+    accepted_hrsa_by_organ[[o]],
+    names(ptr_files_by_organ[[o]])
+  ) %>%
+    transmute(date = alloc_date, aoos_rate, organ = organ_labels[[o]])
+})
+
+rolling_aoos_multi_organ_plot <- rolling_aoos_multi_organ %>%
+  filter(date >= PLOT_START_DATE, date <= PLOT_END_DATE) %>%
+  mutate(organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")))
+
+
+organ_colors <- c("Kidney" = "#E8871E", "Liver" = "#2E75B6", "Heart" = "#70AD47", "Lung" = "#7030A0")
+
+p_aoos_rate_multi_organ <- ggplot(rolling_aoos_multi_organ_plot, aes(x = date, y = aoos_rate, color = organ)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = organ_colors, name = NULL) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 4, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Allocation Out of Sequence Rate",
+    subtitle = "90-day rolling window",
+    x = NULL, y = "AOOS rate (% of accepted offers)"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(face = "bold", size = 18, hjust = 0.5),
+    legend.position = "bottom"
+  )
+
+ggsave(file.path(data_dir, "aoos_rate_multi_organ_90day_rolling.png"), p_aoos_rate_multi_organ, width = 12, height = 6.5, dpi = 300)
+print(p_aoos_rate_multi_organ)
+```
+
+## 10. AOOS start (kidney) -- sequence number where AOOS skipping begins
+
+
+```{r aoos-start-kidney}
+
+aoos_start_ki <- accepted_hrsa_by_organ$ki %>%
+  filter(aoos_flag_hrsa) %>%
+  select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM, MATCH_SUBMIT_DT) %>%
+  inner_join(ptr_data$ki$refusal_map, by = "MATCH_ID", relationship = "many-to-many") %>%
+  filter(PTR_SEQUENCE_NUM < accepted_seq, PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES) %>%
+  group_by(MATCH_ID, PTR_ORG_PLACED, MATCH_SUBMIT_DT) %>%
+  summarise(first_bypass_seq = min(PTR_SEQUENCE_NUM), .groups = "drop") %>%
+  mutate(alloc_date = as.Date(MATCH_SUBMIT_DT)) %>%
+  filter(alloc_date >= PTR_EXTRACT_START, alloc_date <= LATEST_MATCH_DATE)
+
+
+aoos_start_input <- aoos_start_ki %>% transmute(tx_date = alloc_date, PTR_SEQUENCE_NUM = first_bypass_seq)
+
+
+MIN_N_AOOS_START <- 5
+
+rolling_aoos_start_ki <- rolling_seq_all_windows(aoos_start_input, rolling_date_range) %>%
+  filter(!partial_window, n >= MIN_N_AOOS_START)
+
+aoos_start_90day <- rolling_aoos_start_ki %>%
+  filter(tx_date >= PLOT_START_DATE, tx_date <= PLOT_END_DATE) %>%
+  transmute(date = tx_date, Mean = mean_seq, Median = median_seq)
+
+p_aoos_start_mean <- ggplot(aoos_start_90day, aes(x = date, y = Mean)) +
+  geom_line(color = "#E8871E", linewidth = 1.1) +
+  scale_y_continuous(limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 4.3, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Allocation Out of Sequence Start (Mean)",
+    subtitle = "90-day rolling window",
+    x = NULL, y = "Sequence number of first AOOS bypass"
+  ) +
+  theme_minimal(base_size = 18) +
+  theme(plot.title = element_text(face = "bold", size = 20, hjust = 0.5))
+
+ggsave(file.path(data_dir, "aoos_start_mean_90day_rolling.png"), p_aoos_start_mean, width = 14, height = 6, dpi = 300)
+print(p_aoos_start_mean)
+
+p_aoos_start_median <- ggplot(aoos_start_90day, aes(x = date, y = Median)) +
+  geom_line(color = "#1f4e79", linewidth = 1.1) +
+  scale_y_continuous(limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 4.3, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Allocation Out of Sequence Start (Median)",
+    subtitle = "90-day rolling window",
+    x = NULL, y = "Sequence number of first AOOS bypass"
+  ) +
+  theme_minimal(base_size = 18) +
+  theme(plot.title = element_text(face = "bold", size = 20, hjust = 0.5))
+
+ggsave(file.path(data_dir, "aoos_start_median_90day_rolling.png"), p_aoos_start_median, width = 14, height = 6, dpi = 300)
+print(p_aoos_start_median)
+```
+
+## 11. AOOS start, all organs -- 
+
+
+
+```{r multi-organ-aoos-start}
+
+compute_organ_aoos_start_raw <- function(accepted_hrsa_df, refusal_map_df) {
+  accepted_hrsa_df %>%
+    filter(aoos_flag_hrsa) %>%
+    select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM, MATCH_SUBMIT_DT) %>%
+    inner_join(refusal_map_df, by = "MATCH_ID", relationship = "many-to-many") %>%
+    filter(PTR_SEQUENCE_NUM < accepted_seq, PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES) %>%
+    group_by(MATCH_ID, PTR_ORG_PLACED, MATCH_SUBMIT_DT) %>%
+    summarise(first_bypass_seq = min(PTR_SEQUENCE_NUM), .groups = "drop") %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT))
+}
+
+compute_organ_aoos_start <- function(accepted_hrsa_df, refusal_map_df, organ_years,
+                                      window = ROLLING_WINDOW, min_n = MIN_N_AOOS_START) {
+  extract_start <- as.Date(paste0(min(as.integer(organ_years)), "-01-01"))
+
+  organ_start <- compute_organ_aoos_start_raw(accepted_hrsa_df, refusal_map_df) %>%
+    filter(alloc_date >= extract_start)
+
+  latest_date <- max(organ_start$alloc_date, na.rm = TRUE)
+  organ_input <- organ_start %>%
+    filter(alloc_date <= latest_date) %>%
+    transmute(tx_date = alloc_date, PTR_SEQUENCE_NUM = first_bypass_seq)
+
+  date_range <- seq(min(organ_input$tx_date), latest_date, by = "day")
+
+  rolling_seq_all_windows(organ_input, date_range, windows = window) %>%
+    filter(!partial_window, n >= min_n)
+}
+
+rolling_aoos_start_multi_organ <- map_dfr(names(accepted_hrsa_by_organ), function(o) {
+  compute_organ_aoos_start(
+    accepted_hrsa_by_organ[[o]],
+    ptr_data[[o]]$refusal_map,
+    names(ptr_files_by_organ[[o]])
+  ) %>%
+    transmute(date = tx_date, Mean = mean_seq, Median = median_seq, organ = organ_labels[[o]])
+})
+
+aoos_start_multi_organ_plot <- rolling_aoos_start_multi_organ %>%
+  filter(date >= PLOT_START_DATE, date <= PLOT_END_DATE) %>%
+  mutate(organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")))
+
+p_aoos_start_multi_organ_mean <- ggplot(aoos_start_multi_organ_plot, aes(x = date, y = Mean, color = organ)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~organ, scales = "free_y") +
+  scale_color_manual(values = organ_colors, name = NULL) +
+  scale_y_continuous(limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.6) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Allocation Out of Sequence Start (Mean)",
+    subtitle = "90-day rolling window",
+    x = NULL, y = "Sequence number of first AOOS bypass"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 18, hjust = 0.5),
+    strip.text = element_text(face = "bold", size = 13),
+    legend.position = "none"
+  )
+
+ggsave(file.path(data_dir, "aoos_start_mean_multi_organ_90day_rolling.png"), p_aoos_start_multi_organ_mean, width = 12, height = 6.5, dpi = 300)
+print(p_aoos_start_multi_organ_mean)
+
+p_aoos_start_multi_organ_median <- ggplot(aoos_start_multi_organ_plot, aes(x = date, y = Median, color = organ)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~organ, scales = "free_y") +
+  scale_color_manual(values = organ_colors, name = NULL) +
+  scale_y_continuous(limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.6) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Allocation Out of Sequence Start (Median)",
+    subtitle = "90-day rolling window",
+    x = NULL, y = "Sequence number of first AOOS bypass"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 18, hjust = 0.5),
+    strip.text = element_text(face = "bold", size = 13),
+    legend.position = "none"
+  )
+
+ggsave(file.path(data_dir, "aoos_start_median_multi_organ_90day_rolling.png"), p_aoos_start_multi_organ_median, width = 12, height = 6.5, dpi = 300)
+print(p_aoos_start_multi_organ_median)
+```
+
+## 12. Combined sequence number vs. AOOS rate, all organs (paneled)
+
+
+```{r multi-organ-combined-standardized}
+
+compute_organ_mean_seq <- function(accepted_hrsa_df, organ_years,
+                                    window = ROLLING_WINDOW, min_n = MIN_N_PER_ROLLING_WINDOW) {
+  extract_start <- as.Date(paste0(min(as.integer(organ_years)), "-01-01"))
+
+  daily_base <- accepted_hrsa_df %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT)) %>%
+    filter(alloc_date >= extract_start)
+
+  latest_date <- max(daily_base$alloc_date, na.rm = TRUE)
+  daily_base <- daily_base %>% filter(alloc_date <= latest_date)
+
+  date_range <- seq(min(daily_base$alloc_date), latest_date, by = "day")
+  seq_input <- daily_base %>% transmute(tx_date = alloc_date, PTR_SEQUENCE_NUM = PTR_SEQUENCE_NUM)
+
+  rolling_seq_all_windows(seq_input, date_range, windows = window) %>%
+    filter(!partial_window, n >= min_n) %>%
+    transmute(date = tx_date, mean_seq)
+}
+
+organ_seq_rate_joint <- map_dfr(names(accepted_hrsa_by_organ), function(o) {
+  organ_years <- names(ptr_files_by_organ[[o]])
+
+  seq_series <- compute_organ_mean_seq(accepted_hrsa_by_organ[[o]], organ_years)
+  rate_series <- compute_national_rolling_aoos_rate(accepted_hrsa_by_organ[[o]], organ_years) %>%
+    transmute(date = alloc_date, hrsa_aoos_rate = aoos_rate)
+
+  inner_join(seq_series, rate_series, by = "date") %>%
+    filter(date >= ANALYSIS_START_DATE, date <= PLOT_END_DATE) %>%
+    mutate(organ = organ_labels[[o]])
+})
+
+
+organ_seq_rate_z <- organ_seq_rate_joint %>%
+  group_by(organ) %>%
+  mutate(
+    `Mean sequence #` = as.numeric(scale(mean_seq)),
+    `AOOS rate` = as.numeric(scale(hrsa_aoos_rate))
+  ) %>%
+  ungroup() %>%
+  mutate(organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung"))) %>%
+  select(date, organ, `Mean sequence #`, `AOOS rate`) %>%
+  pivot_longer(c(`Mean sequence #`, `AOOS rate`), names_to = "series", values_to = "z")
+
+organ_its_results <- lapply(names(accepted_hrsa_by_organ), function(o) {
+  organ_name <- organ_labels[[o]]
+
+  its_df_organ <- organ_seq_rate_joint %>%
+    filter(organ == organ_name) %>%
+    arrange(date) %>%
+    mutate(
+      time_idx = as.numeric(date - min(date)),
+      cutpoint_idx = as.numeric(cutpoint - min(date)),
+      post = as.integer(date >= cutpoint),
+      time_since_cutpoint = pmax(time_idx - cutpoint_idx, 0),
+      mean_seq_z = as.numeric(scale(mean_seq)),
+      aoos_rate_z = as.numeric(scale(hrsa_aoos_rate))
+    )
+
+  fit_one <- function(outcome_col) {
+    f <- reformulate(c("time_idx", "post", "time_since_cutpoint"), response = outcome_col)
+    lm(f, data = its_df_organ)
+  }
+  model_seq  <- fit_one("mean_seq_z")
+  model_aoos <- fit_one("aoos_rate_z")
+
+  slope_rows <- bind_rows(
+    its_slope_change(model_seq,  "Mean sequence number (z-scored)"),
+    its_slope_change(model_aoos, "AOOS rate (z-scored)")
+  ) %>%
+    mutate(organ = organ_name, .before = 1)
+
+  fitted_pts <- its_df_organ %>%
+    transmute(
+      date, post,
+      `Mean sequence #` = fitted(model_seq),
+      `AOOS rate` = fitted(model_aoos)
+    ) %>%
+    pivot_longer(c(`Mean sequence #`, `AOOS rate`), names_to = "series", values_to = "z") %>%
+    group_by(series, post) %>%
+    filter(date == min(date) | date == max(date)) %>%
+    ungroup() %>%
+    mutate(organ = organ_name)
+
+  list(slope = slope_rows, fitted = fitted_pts)
+})
+
+its_slope_summary_all_organs <- bind_rows(lapply(organ_its_results, `[[`, "slope")) %>%
+  mutate(organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")))
+
+its_fitted_all_organs <- bind_rows(lapply(organ_its_results, `[[`, "fitted")) %>%
+  mutate(organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")))
+
+p_combined_multi_organ <- ggplot(organ_seq_rate_z, aes(x = date, y = z, color = series)) +
+  geom_line(linewidth = 0.7, alpha = 0.75) +
+  geom_line(data = its_fitted_all_organs, aes(x = date, y = z, color = series, group = interaction(series, post)),
+            linewidth = 1.0) +
+  facet_wrap(~organ, scales = "free_y") +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.6) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3, color = "#1A1A1A", fontface = "bold") +
+  scale_color_manual(values = c("Mean sequence #" = "#5B8FC7", "AOOS rate" = "#BF100F")) +
+  labs(
+    title = "Mean Sequence Number vs. AOOS Rate at Acceptance, All Organs",
+    subtitle = "90-day rolling window, z-scored within each organ panel, with fitted ITS trend lines",
+    x = NULL, y = "Standardized value (z-score)", color = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold", size = 18, hjust = 0.5),
+    strip.text = element_text(face = "bold", size = 13)
+  )
+
+ggsave(file.path(data_dir, "combined_seq_vs_aoos_rate_multi_organ.png"), p_combined_multi_organ, width = 13, height = 8, dpi = 300)
+print(p_combined_multi_organ)
+
+its_slope_table_all_organs <- its_slope_summary_all_organs %>%
+  transmute(
+    Organ = organ,
+    `ITS Outcome` = outcome,
+    `Pre-memo trend (per month)`  = round(pre_memo_slope_per_day * 30, 3),
+    `Post-memo trend (per month)` = round(post_memo_slope_per_day * 30, 3),
+    `Trend change (per month)`    = round(slope_change_per_day * 30, 3),
+    `95% CI`                      = sprintf("[%.3f, %.3f]", slope_change_ci_low_per_day * 30, slope_change_ci_high_per_day * 30),
+    p                             = formatC(p_value, format = "e", digits = 2)
+  )
+
+knitr::kable(
+  its_slope_table_all_organs,
+  align = c("l", "l", "r", "r", "r", "r", "r"),
+  caption = "Interrupted time series: change in trend at the OPTN memo, all organs (z-scored units, scaled to a 30-day/monthly rate)"
+)
+
+its_caption_wide_multi_organ <- its_slope_summary_all_organs %>%
+  transmute(
+    organ, outcome,
+    per_month = round(slope_change_per_day * 30, 3),
+    p_fmt = formatC(p_value, format = "e", digits = 2)
+  ) %>%
+  pivot_wider(id_cols = organ, names_from = outcome, values_from = c(per_month, p_fmt))
+
+its_caption_multi_organ <- its_caption_wide_multi_organ %>%
+  mutate(line = sprintf(
+    "%s -- Mean sequence # %.3f (p = %s); AOOS rate %.3f (p = %s)",
+    organ,
+    `per_month_Mean sequence number (z-scored)`,
+    `p_fmt_Mean sequence number (z-scored)`,
+    `per_month_AOOS rate (z-scored)`,
+    `p_fmt_AOOS rate (z-scored)`
+  )) %>%
+  pull(line) %>%
+  paste(collapse = "; ")
+
+cat("\nFor the figure legend --\n")
+cat("Interrupted time series, slope change at memo (per month, z-scored):\n")
+cat(its_caption_multi_organ, "\n")
+```
+
+## 13. Candidates no longer skipped via AOOS, pre- vs. post-memo (all organs)
+
+
+```{r candidates-no-longer-skipped}
+PRE_WINDOW_START  <- as.Date("2024-08-05")
+PRE_WINDOW_END    <- as.Date("2024-12-31")
+POST_WINDOW_START <- as.Date("2025-08-05")
+POST_WINDOW_END   <- as.Date("2025-12-31")
+
+candidates_no_longer_skipped <- map_dfr(names(accepted_hrsa_by_organ), function(o) {
+  raw <- compute_organ_aoos_start_raw(accepted_hrsa_by_organ[[o]], ptr_data[[o]]$refusal_map)
+
+  pre  <- raw %>% filter(alloc_date >= PRE_WINDOW_START,  alloc_date <= PRE_WINDOW_END)
+  post <- raw %>% filter(alloc_date >= POST_WINDOW_START, alloc_date <= POST_WINDOW_END)
+
+  tibble(
+    Organ = organ_labels[[o]],
+    n_pre = nrow(pre), n_post = nrow(post),
+    mean_pre = mean(pre$first_bypass_seq), mean_post = mean(post$first_bypass_seq),
+    median_pre = median(pre$first_bypass_seq), median_post = median(post$first_bypass_seq)
+  ) %>%
+    mutate(
+      mean_diff = mean_post - mean_pre,
+      median_diff = median_post - median_pre
+    )
+})
+
+candidates_no_longer_skipped_mean <- candidates_no_longer_skipped %>%
+  transmute(
+    Organ,
+    `Pre-memo mean (n)`  = paste0(round(mean_pre, 1),  " (n=", n_pre, ")"),
+    `Post-memo mean (n)` = paste0(round(mean_post, 1), " (n=", n_post, ")"),
+    `Increase (mean)`    = round(mean_diff, 1)
+  )
+
+candidates_no_longer_skipped_median <- candidates_no_longer_skipped %>%
+  transmute(
+    Organ,
+    `Pre-memo median (n)`  = paste0(round(median_pre, 1),  " (n=", n_pre, ")"),
+    `Post-memo median (n)` = paste0(round(median_post, 1), " (n=", n_post, ")"),
+    `Increase (median)`    = round(median_diff, 1)
+  )
+
+cat("\n--- Est. additional candidates no longer AOOS-skipped, pre- vs. post-memo (MEAN) ---\n")
+cat("Aug 5-Dec 31, 2024 (pre-memo) vs. Aug 5-Dec 31, 2025 (post-memo)\n\n")
+print(candidates_no_longer_skipped_mean)
+
+cat("\n--- Est. additional candidates no longer AOOS-skipped, pre- vs. post-memo (MEDIAN) ---\n")
+print(candidates_no_longer_skipped_median)
+-- no further
+# adjustment needed before multiplying by volume.
+aggregate_candidates_no_longer_skipped <- candidates_no_longer_skipped %>%
+  transmute(
+    Organ,
+    `AOOS-flagged match runs, post-memo (n)` = n_post,
+    `Est. additional candidates no longer skipped (total, post-memo)` = round(mean_diff * n_post)
+  )
+
+cat("\n--- Est. TOTAL additional candidates evaluated in normal sequence before the first AOOS bypass ---\n")
+cat("Aug 5-Dec 31, 2025, holding the actual post-memo volume of AOOS-flagged match runs fixed at its observed level\n\n")
+print(aggregate_candidates_no_longer_skipped)
+
+
+aggregate_candidates_no_longer_skipped_monthmatched <- map_dfr(names(accepted_hrsa_by_organ), function(o) {
+  raw <- compute_organ_aoos_start_raw(accepted_hrsa_by_organ[[o]], ptr_data[[o]]$refusal_map)
+
+  month_matched <- pmap_dfr(yoy_month_buckets, function(bucket, pre_start, pre_end, post_start, post_end) {
+    pre_month  <- raw %>% filter(alloc_date >= pre_start,  alloc_date <= pre_end)
+    post_month <- raw %>% filter(alloc_date >= post_start, alloc_date <= post_end)
+    tibble(
+      bucket = bucket,
+      n_pre_month = nrow(pre_month),
+      n_post_month = nrow(post_month),
+      contribution = (mean(post_month$first_bypass_seq) - mean(pre_month$first_bypass_seq)) * nrow(post_month)
+    )
+  })
+
+  tibble(
+    Organ = organ_labels[[o]],
+    `AOOS-flagged match runs, post-memo (n)` = sum(month_matched$n_post_month),
+    `Est. additional candidates no longer skipped (total, post-memo)` = round(sum(month_matched$contribution, na.rm = TRUE)),
+    n_months_with_data = sum(!is.na(month_matched$contribution))
+  )
+})
+
+cat("\n--- Est. TOTAL additional candidates evaluated in normal sequence before the first AOOS bypass (month-by-month, year-over-year matched) ---\n")
+print(aggregate_candidates_no_longer_skipped_monthmatched)
+
+```
+
+
+## 14. Table 1, all organs 
+
+```{r table1-all-organs}
+
+skip_severity_by_organ <- lapply(names(accepted_hrsa_by_organ), function(o) {
+  ptr_data[[o]]$accepted %>%
+    select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM, MATCH_SUBMIT_DT) %>%
+    inner_join(ptr_data[[o]]$refusal_map, by = "MATCH_ID", relationship = "many-to-many") %>%
+    filter(PTR_SEQUENCE_NUM < accepted_seq, PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES) %>%
+    group_by(MATCH_ID, PTR_ORG_PLACED, MATCH_SUBMIT_DT) %>%
+    summarise(n_bypass_upstream = n(), .groups = "drop") %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT))
+})
+names(skip_severity_by_organ) <- names(accepted_hrsa_by_organ)
+
+n_accepted_offers_period <- function(o, start_date, end_date) {
+  accepted_hrsa_by_organ[[o]] %>%
+    filter(as.Date(MATCH_SUBMIT_DT) >= start_date, as.Date(MATCH_SUBMIT_DT) <= end_date) %>%
+    nrow()
+}
+
+aoos_rate_period_organ <- function(o, start_date, end_date) {
+  df <- accepted_hrsa_by_organ[[o]] %>%
+    filter(as.Date(MATCH_SUBMIT_DT) >= start_date, as.Date(MATCH_SUBMIT_DT) <= end_date)
+  tibble(n_total = nrow(df), aoos_rate = mean(df$aoos_flag_hrsa, na.rm = TRUE))
+}
+
+
+mean_seq_period_organ <- function(o, start_date, end_date) {
+  accepted_hrsa_by_organ[[o]] %>%
+    filter(as.Date(MATCH_SUBMIT_DT) >= start_date, as.Date(MATCH_SUBMIT_DT) <= end_date) %>%
+    pull(PTR_SEQUENCE_NUM) %>%
+    mean(na.rm = TRUE)
+}
+
+aoos_skip_rate_period_organ <- function(o, start_date, end_date) {
+  n_total <- n_accepted_offers_period(o, start_date, end_date)
+  total_skips <- skip_severity_by_organ[[o]] %>%
+    filter(alloc_date >= start_date, alloc_date <= end_date) %>%
+    pull(n_bypass_upstream) %>% sum()
+  tibble(n_total = n_total, total_skips = total_skips, skips_per_offer = total_skips / n_total)
+}
+
+table1_organ_summary <- map_dfr(names(accepted_hrsa_by_organ), function(o) {
+  organ_name <- organ_labels[[o]]
+
+  n_pre  <- n_accepted_offers_period(o, PRE_WINDOW_START, PRE_WINDOW_END)
+  n_post <- n_accepted_offers_period(o, POST_WINDOW_START, POST_WINDOW_END)
+
+  aoos_pre  <- aoos_rate_period_organ(o, PRE_WINDOW_START, PRE_WINDOW_END)
+  aoos_post <- aoos_rate_period_organ(o, POST_WINDOW_START, POST_WINDOW_END)
+
+  skip_pre  <- aoos_skip_rate_period_organ(o, PRE_WINDOW_START, PRE_WINDOW_END)
+  skip_post <- aoos_skip_rate_period_organ(o, POST_WINDOW_START, POST_WINDOW_END)
+
+  mean_seq_pre  <- mean_seq_period_organ(o, PRE_WINDOW_START, PRE_WINDOW_END)
+  mean_seq_post <- mean_seq_period_organ(o, POST_WINDOW_START, POST_WINDOW_END)
+
+
+  month_matched <- pmap_dfr(yoy_month_buckets, function(bucket, pre_start, pre_end, post_start, post_end) {
+    aoos_pre_b  <- aoos_rate_period_organ(o, pre_start, pre_end)
+    aoos_post_b <- aoos_rate_period_organ(o, post_start, post_end)
+    skip_pre_b  <- aoos_skip_rate_period_organ(o, pre_start, pre_end)
+    skip_post_b <- aoos_skip_rate_period_organ(o, post_start, post_end)
+    tibble(
+      bucket = bucket,
+      aoos_offers_avoided_month = (aoos_pre_b$aoos_rate - aoos_post_b$aoos_rate) * aoos_post_b$n_total,
+      candidates_spared_month = (skip_pre_b$skips_per_offer - skip_post_b$skips_per_offer) * skip_post_b$n_total
+    )
+  })
+
+  tibble(
+    organ = organ_name,
+    n_pre = n_pre, n_post = n_post,
+    aoos_rate_pre = aoos_pre$aoos_rate, aoos_rate_post = aoos_post$aoos_rate,
+    mean_seq_pre = mean_seq_pre, mean_seq_post = mean_seq_post,
+    skips_per_offer_pre = skip_pre$skips_per_offer, skips_per_offer_post = skip_post$skips_per_offer,
+    total_skips_pre = skip_pre$total_skips, total_skips_post = skip_post$total_skips,
+    est_prevented_aoos_offers = sum(month_matched$aoos_offers_avoided_month),
+    est_fewer_candidates_skipped = sum(month_matched$candidates_spared_month)
+  )
+})
+
+
+table1_organ_summary_full <- table1_organ_summary %>%
+  left_join(
+    candidates_no_longer_skipped %>%
+      transmute(
+        organ = Organ,
+        aoos_start_mean_pre = mean_pre, aoos_start_mean_post = mean_post,
+        aoos_start_median_pre = median_pre, aoos_start_median_post = median_post,
+        n_aoos_pre = n_pre, n_aoos_post = n_post
+      ),
+    by = "organ"
+  ) %>%
+  mutate(
+    total_candidates_before_bypass_pre  = round((aoos_start_mean_pre  - 1) * n_aoos_pre),
+    total_candidates_before_bypass_post = round((aoos_start_mean_post - 1) * n_aoos_post)
+  )
+
+table1_all_organs_long <- table1_organ_summary_full %>%
+  transmute(
+    organ,
+    `No. of Accepted Offers___Pre-memo`   = format(n_pre, big.mark = ","),
+    `No. of Accepted Offers___Post-memo`  = format(n_post, big.mark = ","),
+    `AOOS Rate___Pre-memo`                = sprintf("%.1f%%", aoos_rate_pre * 100),
+    `AOOS Rate___Post-memo`               = sprintf("%.1f%%", aoos_rate_post * 100),
+    `Mean Sequence No. (Accepted Offer)___Pre-memo`  = sprintf("%.1f", mean_seq_pre),
+    `Mean Sequence No. (Accepted Offer)___Post-memo` = sprintf("%.1f", mean_seq_post),
+    `AOOS Start Sequence No.___Pre-memo`  = sprintf("%.1f", aoos_start_mean_pre),
+    `AOOS Start Sequence No.___Post-memo` = sprintf("%.1f", aoos_start_mean_post),
+    `Median Sequence No. (First AOOS Bypass)___Pre-memo`  = sprintf("%.1f", aoos_start_median_pre),
+    `Median Sequence No. (First AOOS Bypass)___Post-memo` = sprintf("%.1f", aoos_start_median_post),
+    `Total Candidates Offered Before First AOOS Bypass___Pre-memo`  = format(total_candidates_before_bypass_pre, big.mark = ","),
+    `Total Candidates Offered Before First AOOS Bypass___Post-memo` = format(total_candidates_before_bypass_post, big.mark = ","),
+    `Avg. AOOS Skips per Accepted Offer___Pre-memo`  = sprintf("%.2f", skips_per_offer_pre),
+    `Avg. AOOS Skips per Accepted Offer___Post-memo` = sprintf("%.2f", skips_per_offer_post),
+    `Total Candidates Skipped via AOOS___Pre-memo`  = format(total_skips_pre, big.mark = ","),
+    `Total Candidates Skipped via AOOS___Post-memo` = format(total_skips_post, big.mark = ","),
+    `Est. Fewer Candidates Skipped via AOOS, Post-Memo___Pre-memo`  = "\u2014",
+    `Est. Fewer Candidates Skipped via AOOS, Post-Memo___Post-memo` = format(round(est_fewer_candidates_skipped), big.mark = ","),
+    `Est. No. of Prevented AOOS Offers, Post-Memo___Pre-memo`  = "\u2014",
+    `Est. No. of Prevented AOOS Offers, Post-Memo___Post-memo` = format(round(est_prevented_aoos_offers), big.mark = ",")
+  ) %>%
+  pivot_longer(-organ, names_to = c("Variable", ".value"), names_sep = "___") %>%
+  mutate(
+    organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")),
+    Variable = factor(Variable, levels = c(
+      "No. of Accepted Offers", "AOOS Rate", "Mean Sequence No. (Accepted Offer)",
+      "AOOS Start Sequence No.", "Median Sequence No. (First AOOS Bypass)",
+      "Total Candidates Offered Before First AOOS Bypass",
+      "Avg. AOOS Skips per Accepted Offer", "Total Candidates Skipped via AOOS",
+      "Est. Fewer Candidates Skipped via AOOS, Post-Memo", "Est. No. of Prevented AOOS Offers, Post-Memo"
+    ))
+  ) %>%
+  arrange(Variable, organ)
+
+table1_all_organs_wide <- table1_all_organs_long %>%
+  pivot_wider(
+    id_cols = Variable,
+    names_from = organ,
+    values_from = c(`Pre-memo`, `Post-memo`),
+    names_glue = "{organ}_{.value}",
+    names_vary = "slowest"
+  )
+
+knitr::kable(
+  table1_all_organs_wide,
+  col.names = c("", rep(c("Pre-memo", "Post-memo"), 4)),
+  align = c("l", rep("r", 8)),
+  caption = "Table 1, all organs (accepted-offers basis): Aug 5-Dec 31, 2024 vs. 2025"
+) %>%
+  kableExtra::add_header_above(c(" " = 1, "Kidney" = 2, "Liver" = 2, "Heart" = 2, "Lung" = 2)) %>%
+  kableExtra::row_spec(c(3, 6), hline_after = TRUE)
+```
+
+## 15. Shared setup for the AOOS bypass analysis (Section 15k's plot, Section 15l's significance test)
+
+
+```{r aoos-vs-notaoos-functions}
+
+SYSTEM_GENERATED_CODES <- c(883, 886, 870, 871)
+
+
+build_accepted_flag_by_offer_test <- function(accepted_df, refusal_map_df, code_test) {
+  upstream_counts <- accepted_df %>%
+    select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM) %>%
+    inner_join(refusal_map_df, by = "MATCH_ID", relationship = "many-to-many") %>%
+    filter(PTR_SEQUENCE_NUM < accepted_seq,
+           !(PTR_PRIME_OPO_REFUSAL_ID %in% SYSTEM_GENERATED_CODES)) %>%
+    group_by(MATCH_ID, PTR_ORG_PLACED) %>%
+    summarise(flag = sum(code_test(PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT)), .groups = "drop")
+
+  accepted_df %>%
+    left_join(upstream_counts, by = c("MATCH_ID", "PTR_ORG_PLACED")) %>%
+    mutate(
+      flag = replace_na(flag, 0),
+      alloc_month = floor_date(as.Date(MATCH_SUBMIT_DT), "month")
+    ) %>%
+    filter(alloc_month >= as.Date("2022-10-01"), alloc_month <= as.Date("2025-12-31"))
+}
+
+build_accepted_flag_by_offer_test_ext2021 <- function(accepted_df, refusal_map_df, code_test) {
+  upstream_counts <- accepted_df %>%
+    select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM) %>%
+    inner_join(refusal_map_df, by = "MATCH_ID", relationship = "many-to-many") %>%
+    filter(PTR_SEQUENCE_NUM < accepted_seq,
+           !(PTR_PRIME_OPO_REFUSAL_ID %in% SYSTEM_GENERATED_CODES)) %>%
+    group_by(MATCH_ID, PTR_ORG_PLACED) %>%
+    summarise(flag = sum(code_test(PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT)), .groups = "drop")
+
+  accepted_df %>%
+    left_join(upstream_counts, by = c("MATCH_ID", "PTR_ORG_PLACED")) %>%
+    mutate(
+      flag = replace_na(flag, 0),
+      alloc_month = floor_date(as.Date(MATCH_SUBMIT_DT), "month")
+    ) %>%
+    filter(alloc_month >= as.Date("2021-10-01"), alloc_month <= as.Date("2025-12-31"))
+}
+
+CHECK_WINDOW <- 90
+SECTION15_PLOT_START_DATE <- as.Date("2023-01-01")
+```
+
+## Section 15k: AOOS, other OPO bypass, and sequence number, all four organs (90-day rolling window)
+
+
+
+```{r aoos-notaoos-seq-all-organs}
+build_aoos_notaoos_seq_organ_df <- function(organ_key) {
+  accepted_organ <- ptr_data[[organ_key]]$accepted
+  refusal_map_organ <- ptr_data[[organ_key]]$refusal_map
+  organ_years <- names(ptr_files_by_organ[[organ_key]])
+
+  accepted_aoos_organ <- build_accepted_flag_by_offer_test(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) code %in% AOOS_BYPASS_CODES
+  ) %>%
+    rename(aoos_flag_hrsa = flag)
+
+  accepted_notaoos_organ <- build_accepted_flag_by_offer_test(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) offer_acpt == "B" & !(code %in% AOOS_BYPASS_CODES)
+  ) %>%
+    rename(aoos_flag_hrsa = flag)
+
+  accepted_seq_organ <- accepted_organ %>%
+    mutate(aoos_flag_hrsa = PTR_SEQUENCE_NUM)
+
+  rolling_aoos_organ <- compute_national_rolling_aoos_rate(accepted_aoos_organ, organ_years, window = CHECK_WINDOW) %>%
+    transmute(date = alloc_date, events_per_offer = aoos_rate, code_type = "AOOS")
+
+  rolling_notaoos_organ <- compute_national_rolling_aoos_rate(accepted_notaoos_organ, organ_years, window = CHECK_WINDOW) %>%
+    transmute(date = alloc_date, events_per_offer = aoos_rate, code_type = "Other OPO bypass")
+
+  rolling_seq_organ <- compute_national_rolling_aoos_rate(accepted_seq_organ, organ_years, window = CHECK_WINDOW) %>%
+    transmute(date = alloc_date, events_per_offer = aoos_rate, code_type = "Sequence number")
+
+  bind_rows(rolling_aoos_organ, rolling_notaoos_organ, rolling_seq_organ) %>%
+    filter(date >= SECTION15_PLOT_START_DATE, date <= PLOT_END_DATE)
+}
+
+aoos_notaoos_seq_all_organs_plot_df <- map_dfr(names(organ_labels), function(organ_key) {
+  build_aoos_notaoos_seq_organ_df(organ_key) %>%
+    mutate(organ = organ_labels[[organ_key]])
+}) %>%
+  mutate(
+    organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")),
+    code_type = factor(code_type, levels = c("AOOS", "Other OPO bypass", "Sequence number"))
+  )
+```
+
+```{r fig-aoos-notaoos-seq-all-organs, fig.width=12, fig.height=9}
+p_aoos_notaoos_seq_all_organs <- ggplot(aoos_notaoos_seq_all_organs_plot_df, aes(x = date, y = events_per_offer, color = code_type)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ organ, scales = "free_y", ncol = 2) +
+  scale_color_manual(
+    values = c("AOOS" = "#BF100F", "Other OPO bypass" = "#5B8FC7", "Sequence number" = "#E8A33D"),
+    labels = c(
+      "AOOS" = "Number of AOOS bypasses",
+      "Other OPO bypass" = "Number of other OPO bypasses",
+      "Sequence number" = "Sequence number at acceptance"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(labels = scales::comma_format(accuracy = 0.1), limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3.6, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Sequence Number and Number of Bypasses",
+    subtitle = "90-day rolling window; by organ",
+    x = NULL, y = "Mean per accepted offer"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 17, hjust = 0.5),
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold", size = 12)
+  )
+
+ggsave(file.path(data_dir, "aoos_notaoos_seqnum.png"), p_aoos_notaoos_seq_all_organs, width = 12, height = 9, dpi = 300)
+print(p_aoos_notaoos_seq_all_organs)
+```
+
+
+
+```{r fig-aoos-notaoos-only-all-organs, fig.width=12, fig.height=9}
+
+FIG2_PLOT_START_DATE <- as.Date("2022-01-01")
+
+aoos_notaoos_no_min_n_plot_df <- map_dfr(names(organ_labels), function(organ_key) {
+  accepted_organ <- ptr_data[[organ_key]]$accepted
+  refusal_map_organ <- ptr_data[[organ_key]]$refusal_map
+  organ_years <- names(ptr_files_by_organ[[organ_key]])
+
+  accepted_aoos_organ <- build_accepted_flag_by_offer_test_ext2021(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) code %in% AOOS_BYPASS_CODES
+  ) %>%
+    rename(aoos_flag_hrsa = flag)
+
+  accepted_notaoos_organ <- build_accepted_flag_by_offer_test_ext2021(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) offer_acpt == "B" & !(code %in% AOOS_BYPASS_CODES)
+  ) %>%
+    rename(aoos_flag_hrsa = flag)
+
+  rolling_aoos_organ <- compute_national_rolling_aoos_rate(accepted_aoos_organ, organ_years, window = CHECK_WINDOW, min_n = 0) %>%
+    transmute(date = alloc_date, events_per_offer = aoos_rate, code_type = "AOOS")
+
+  rolling_notaoos_organ <- compute_national_rolling_aoos_rate(accepted_notaoos_organ, organ_years, window = CHECK_WINDOW, min_n = 0) %>%
+    transmute(date = alloc_date, events_per_offer = aoos_rate, code_type = "Other OPO bypass")
+
+  bind_rows(rolling_aoos_organ, rolling_notaoos_organ) %>%
+    filter(date >= FIG2_PLOT_START_DATE, date <= PLOT_END_DATE) %>%
+    mutate(organ = organ_labels[[organ_key]])
+}) %>%
+  mutate(
+    organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")),
+    code_type = factor(code_type, levels = c("AOOS", "Other OPO bypass"))
+  )
+
+p_aoos_notaoos_only_all_organs <- ggplot(
+  aoos_notaoos_no_min_n_plot_df,
+  aes(x = date, y = events_per_offer, color = code_type)
+) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ organ, scales = "free_y", ncol = 2) +
+  scale_color_manual(
+    values = c("AOOS" = "#BF100F", "Other OPO bypass" = "#5B8FC7"),
+    labels = c(
+      "AOOS" = "Number of AOOS bypasses",
+      "Other OPO bypass" = "Number of non-AOOS bypasses"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(labels = scales::comma_format(accuracy = 0.1), limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3.6, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Number of AOOS and Non-AOOS Bypasses",
+    subtitle = "90-day rolling window; by organ",
+    x = NULL, y = "Mean per accepted offer"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 17, hjust = 0.5),
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold", size = 12)
+  )
+
+ggsave(file.path(data_dir, "aoos_notaoos_bypass.png"), p_aoos_notaoos_only_all_organs, width = 12, height = 9, dpi = 300)
+print(p_aoos_notaoos_only_all_organs)
+```
+
+
+```{r fig-aoos-notaoos-seq-rescaled-all-organs, fig.width=12, fig.height=9}
+SEQ_NUM_SCALE_BY_ORGAN <- c(Kidney = 4, Liver = 2, Heart = 4, Lung = 4)
+
+
+SEQ_NUM_SEC_AXIS_SCALE <- 4
+
+aoos_notaoos_seq_rescaled_df <- aoos_notaoos_seq_all_organs_plot_df %>%
+  mutate(events_per_offer = if_else(
+    code_type == "Sequence number",
+    events_per_offer / SEQ_NUM_SCALE_BY_ORGAN[as.character(organ)],
+    events_per_offer
+  ))
+
+p_aoos_notaoos_seq_rescaled_all_organs <- ggplot(aoos_notaoos_seq_rescaled_df, aes(x = date, y = events_per_offer, color = code_type)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ organ, scales = "free_y", ncol = 2) +
+  scale_color_manual(
+    values = c("AOOS" = "#BF100F", "Other OPO bypass" = "#5B8FC7", "Sequence number" = "#E8A33D"),
+    labels = c(
+      "AOOS" = "Number of AOOS bypasses",
+      "Other OPO bypass" = "Number of other OPO bypasses",
+      "Sequence number" = "Sequence number at acceptance"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(
+    labels = scales::comma_format(accuracy = 0.1),
+    limits = c(0, NA),
+    sec.axis = sec_axis(
+      ~ . * SEQ_NUM_SEC_AXIS_SCALE,
+      name = "Mean sequence number per accepted offer",
+      labels = scales::comma_format(accuracy = 1)
+    )
+  ) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3.6, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Sequence Number and Number of Bypasses (Rescaled)",
+    subtitle = "90-day rolling window; by organ",
+    x = NULL, y = "Mean bypasses per accepted offer"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 17, hjust = 0.5),
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold", size = 12)
+  )
+
+ggsave(file.path(data_dir, "aoos_notaoos_seq_rescaled_90day_rolling_all_organs.png"), p_aoos_notaoos_seq_rescaled_all_organs, width = 12, height = 9, dpi = 300)
+print(p_aoos_notaoos_seq_rescaled_all_organs)
+```
+
+### Total accepted offers, 2022-2025 (all organs)
+
+
+```{r total-accepted-offers-2022-2025}
+total_offers_2022_2025 <- map_dfr(names(organ_labels), function(o) {
+  tibble(
+    organ = organ_labels[[o]],
+    n_accepted_offers = n_accepted_offers_period(o, as.Date("2022-01-01"), as.Date("2025-12-31"))
+  )
+})
+
+total_offers_2022_2025 <- bind_rows(
+  total_offers_2022_2025,
+  tibble(organ = "Total (all 4 organs)", n_accepted_offers = sum(total_offers_2022_2025$n_accepted_offers))
+)
+
+print(total_offers_2022_2025, n = Inf)
+```
+
+
+## Section 15l: Interrupted time series -- is the change at the memo in Section 15k's plot significant
+
+
+```{r its-weekly-all-series}
+build_weekly_series_organ <- function(organ_key) {
+  accepted_organ <- ptr_data[[organ_key]]$accepted
+  refusal_map_organ <- ptr_data[[organ_key]]$refusal_map
+
+  accepted_aoos_organ <- build_accepted_flag_by_offer_test(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) code %in% AOOS_BYPASS_CODES
+  ) %>%
+    rename(aoos_flag_hrsa = flag) %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT), week_start = floor_date(alloc_date, "week"))
+
+  accepted_notaoos_organ <- build_accepted_flag_by_offer_test(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) offer_acpt == "B" & !(code %in% AOOS_BYPASS_CODES)
+  ) %>%
+    rename(aoos_flag_hrsa = flag) %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT), week_start = floor_date(alloc_date, "week"))
+
+  accepted_seq_organ <- accepted_organ %>%
+    mutate(
+      aoos_flag_hrsa = PTR_SEQUENCE_NUM,
+      alloc_date = as.Date(MATCH_SUBMIT_DT),
+      week_start = floor_date(alloc_date, "week")
+    )
+
+  weekly_aoos <- accepted_aoos_organ %>%
+    group_by(week_start) %>%
+    summarise(n = n(), events_per_offer = mean(aoos_flag_hrsa), .groups = "drop") %>%
+    filter(n >= MIN_N_PER_ROLLING_WINDOW) %>%
+    mutate(code_type = "AOOS")
+
+  weekly_notaoos <- accepted_notaoos_organ %>%
+    group_by(week_start) %>%
+    summarise(n = n(), events_per_offer = mean(aoos_flag_hrsa), .groups = "drop") %>%
+    filter(n >= MIN_N_PER_ROLLING_WINDOW) %>%
+    mutate(code_type = "Other OPO bypass")
+
+  weekly_seq <- accepted_seq_organ %>%
+    group_by(week_start) %>%
+    summarise(n = n(), events_per_offer = mean(aoos_flag_hrsa), .groups = "drop") %>%
+    filter(n >= MIN_N_PER_ROLLING_WINDOW) %>%
+    mutate(code_type = "Sequence number")
+
+  bind_rows(weekly_aoos, weekly_notaoos, weekly_seq) %>%
+    rename(alloc_date = week_start) %>%
+    filter(
+      alloc_date >= SECTION15_PLOT_START_DATE, alloc_date <= PLOT_END_DATE,
+  
+      alloc_date != floor_date(cutpoint, "week")
+    )
+}
+
+weekly_all_series_all_organs <- map_dfr(names(organ_labels), function(organ_key) {
+  build_weekly_series_organ(organ_key) %>%
+    mutate(organ = organ_labels[[organ_key]])
+}) %>%
+  mutate(
+    organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")),
+    code_type = factor(code_type, levels = c("AOOS", "Other OPO bypass", "Sequence number"))
+  )
+
+run_its_model_weekly <- function(df) {
+  df <- df %>%
+    arrange(alloc_date) %>%
+    mutate(
+      time = as.integer(alloc_date - min(alloc_date)),
+      post = as.integer(alloc_date >= cutpoint),
+      time_since_memo = if_else(alloc_date >= cutpoint, as.integer(alloc_date - cutpoint) + 1L, 0L)
+    )
+
+  model <- lm(events_per_offer ~ time + post + time_since_memo, data = df, weights = n)
+  co <- coef(model)
+  vc <- vcov(model)
+  cf <- summary(model)$coefficients
+  ci <- confint(model)
+
+  pre_slope <- unname(co["time"])
+  level_change <- unname(co["post"])
+  slope_change <- unname(co["time_since_memo"])
+  post_slope <- pre_slope + slope_change
+  post_slope_se <- sqrt(vc["time", "time"] + vc["time_since_memo", "time_since_memo"] +
+                           2 * vc["time", "time_since_memo"])
+  post_slope_p <- 2 * pt(-abs(post_slope / post_slope_se), df.residual(model))
+
+  time_at_transition <- max(df$time[df$post == 0])
+  pre_level_at_transition <- unname(co["(Intercept)"]) + pre_slope * time_at_transition
+
+  tibble(
+    n_weeks = nrow(df),
+    level_change = level_change,
+    level_change_lower = ci["post", 1], level_change_upper = ci["post", 2],
+    level_change_pct = 100 * level_change / pre_level_at_transition,
+    level_change_p = cf["post", "Pr(>|t|)"],
+    slope_change = slope_change, slope_change_p = cf["time_since_memo", "Pr(>|t|)"],
+    post_slope = post_slope, post_slope_p = post_slope_p
+  )
+}
+
+its_results_weekly <- weekly_all_series_all_organs %>%
+  group_by(organ, code_type) %>%
+  group_modify(~ run_its_model_weekly(.x)) %>%
+  ungroup() %>%
+  arrange(organ, code_type)
+
+print(its_results_weekly, n = Inf, width = Inf)
+```
+
+
+
+```{r its-daily-all-series}
+build_daily_series_organ <- function(organ_key) {
+  accepted_organ <- ptr_data[[organ_key]]$accepted
+  refusal_map_organ <- ptr_data[[organ_key]]$refusal_map
+
+  accepted_aoos_organ <- build_accepted_flag_by_offer_test_ext2021(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) code %in% AOOS_BYPASS_CODES
+  ) %>%
+    rename(aoos_flag_hrsa = flag) %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT))
+
+  accepted_notaoos_organ <- build_accepted_flag_by_offer_test_ext2021(
+    accepted_organ, refusal_map_organ,
+    function(code, offer_acpt) offer_acpt == "B" & !(code %in% AOOS_BYPASS_CODES)
+  ) %>%
+    rename(aoos_flag_hrsa = flag) %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT))
+
+
+  daily_aoos <- accepted_aoos_organ %>%
+    group_by(alloc_date) %>%
+    summarise(n = n(), events_per_offer = mean(aoos_flag_hrsa), .groups = "drop") %>%
+    mutate(code_type = "AOOS")
+
+  daily_notaoos <- accepted_notaoos_organ %>%
+    group_by(alloc_date) %>%
+    summarise(n = n(), events_per_offer = mean(aoos_flag_hrsa), .groups = "drop") %>%
+    mutate(code_type = "Other OPO bypass")
+
+  bind_rows(daily_aoos, daily_notaoos) %>%
+    filter(alloc_date >= as.Date("2022-01-01"), alloc_date <= PLOT_END_DATE)
+}
+
+daily_all_series_all_organs <- map_dfr(names(organ_labels), function(organ_key) {
+  build_daily_series_organ(organ_key) %>%
+    mutate(organ = organ_labels[[organ_key]])
+}) %>%
+  mutate(
+    organ = factor(organ, levels = c("Kidney", "Liver", "Heart", "Lung")),
+    code_type = factor(code_type, levels = c("AOOS", "Other OPO bypass"))
+  )
+
+run_its_model_daily <- function(df) {
+  df <- df %>%
+    arrange(alloc_date) %>%
+    mutate(
+      time = as.integer(alloc_date - min(alloc_date)),
+      post = as.integer(alloc_date >= cutpoint),
+      time_since_memo = if_else(alloc_date >= cutpoint, as.integer(alloc_date - cutpoint) + 1L, 0L)
+    )
+
+  model <- lm(events_per_offer ~ time + post + time_since_memo, data = df, weights = n)
+  co <- coef(model)
+  vc <- vcov(model)
+  cf <- summary(model)$coefficients
+  ci <- confint(model)
+
+  pre_slope <- unname(co["time"])
+  level_change <- unname(co["post"])
+  slope_change <- unname(co["time_since_memo"])
+  post_slope <- pre_slope + slope_change
+  post_slope_se <- sqrt(vc["time", "time"] + vc["time_since_memo", "time_since_memo"] +
+                           2 * vc["time", "time_since_memo"])
+  post_slope_p <- 2 * pt(-abs(post_slope / post_slope_se), df.residual(model))
+
+  time_at_transition <- max(df$time[df$post == 0])
+  pre_level_at_transition <- unname(co["(Intercept)"]) + pre_slope * time_at_transition
+
+  tibble(
+    n_days = nrow(df),
+    level_change = level_change,
+    level_change_lower = ci["post", 1], level_change_upper = ci["post", 2],
+    level_change_pct = 100 * level_change / pre_level_at_transition,
+    level_change_p = cf["post", "Pr(>|t|)"],
+    slope_change = slope_change, slope_change_p = cf["time_since_memo", "Pr(>|t|)"],
+    post_slope = post_slope, post_slope_p = post_slope_p
+  )
+}
+
+its_results_daily <- daily_all_series_all_organs %>%
+  group_by(organ, code_type) %>%
+  group_modify(~ run_its_model_daily(.x)) %>%
+  ungroup() %>%
+  arrange(organ, code_type)
+
+print(its_results_daily, n = Inf, width = Inf)
+```
+
+
+```{r offer-acpt-by-code}
+
+offer_acpt_summary_by_code <- map_dfr(names(organ_labels), function(organ_key) {
+  ptr_data[[organ_key]]$refusal_map %>%
+    count(PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT, name = "n_rows") %>%
+    mutate(organ = organ_labels[[organ_key]])
+}) %>%
+  group_by(PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT) %>%
+  summarise(n_rows = sum(n_rows), .groups = "drop") %>%
+  group_by(PTR_PRIME_OPO_REFUSAL_ID) %>%
+  mutate(pct_of_code = n_rows / sum(n_rows) * 100) %>%
+  ungroup() %>%
+  mutate(is_aoos_code = PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES) %>%
+  arrange(desc(is_aoos_code), PTR_PRIME_OPO_REFUSAL_ID, desc(n_rows))
+
+
+nonaoos_bypass_codes <- offer_acpt_summary_by_code %>%
+  filter(
+    PTR_OFFER_ACPT == "B",
+    !(PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES),
+    !(PTR_PRIME_OPO_REFUSAL_ID %in% SYSTEM_GENERATED_CODES)
+  ) %>%
+  distinct(PTR_PRIME_OPO_REFUSAL_ID) %>%
+  arrange(PTR_PRIME_OPO_REFUSAL_ID) %>%
+  pull(PTR_PRIME_OPO_REFUSAL_ID)
+
+print(nonaoos_bypass_codes)
+```
+
+
+
+## Section 17: Exploratory -- which non-AOOS code is driving the "Other OPO bypass" line (Kidney only)
+
+
+```{r kidney-nonaoos-by-code}
+kidney_accepted <- ptr_data[["ki"]]$accepted
+kidney_refusal_map <- ptr_data[["ki"]]$refusal_map
+kidney_years <- names(ptr_files_by_organ[["ki"]])
+
+
+kidney_nonaoos_codes <- kidney_refusal_map %>%
+  filter(
+    PTR_OFFER_ACPT == "B",
+    !(PTR_PRIME_OPO_REFUSAL_ID %in% AOOS_BYPASS_CODES),
+    !(PTR_PRIME_OPO_REFUSAL_ID %in% SYSTEM_GENERATED_CODES)
+  ) %>%
+  distinct(PTR_PRIME_OPO_REFUSAL_ID) %>%
+  arrange(PTR_PRIME_OPO_REFUSAL_ID) %>%
+  pull(PTR_PRIME_OPO_REFUSAL_ID)
+
+
+kidney_top_codes <- c(850, 851, 852)
+kidney_code_buckets <- c(as.character(kidney_top_codes), "Other")
+
+
+kidney_accepted_filtered <- kidney_accepted %>%
+  mutate(alloc_month = floor_date(as.Date(MATCH_SUBMIT_DT), "month")) %>%
+  filter(alloc_month >= as.Date("2022-10-01"), alloc_month <= as.Date("2025-12-31"))
+
+kidney_nonaoos_upstream_counts <- kidney_accepted_filtered %>%
+  select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM) %>%
+  inner_join(kidney_refusal_map, by = "MATCH_ID", relationship = "many-to-many") %>%
+  filter(
+    PTR_SEQUENCE_NUM < accepted_seq,
+    PTR_OFFER_ACPT == "B",
+    PTR_PRIME_OPO_REFUSAL_ID %in% kidney_nonaoos_codes
+  ) %>%
+  mutate(code_bucket = if_else(
+    PTR_PRIME_OPO_REFUSAL_ID %in% kidney_top_codes,
+    as.character(PTR_PRIME_OPO_REFUSAL_ID),
+    "Other"
+  )) %>%
+  count(MATCH_ID, PTR_ORG_PLACED, code_bucket, name = "flag")
+
+
+kidney_code_rate_df <- map_dfr(kidney_code_buckets, function(this_bucket) {
+  accepted_this_bucket <- kidney_accepted_filtered %>%
+    left_join(
+      kidney_nonaoos_upstream_counts %>%
+        filter(code_bucket == this_bucket) %>%
+        select(MATCH_ID, PTR_ORG_PLACED, flag),
+      by = c("MATCH_ID", "PTR_ORG_PLACED")
+    ) %>%
+    mutate(aoos_flag_hrsa = replace_na(flag, 0))
+
+  compute_national_rolling_aoos_rate(accepted_this_bucket, kidney_years, window = CHECK_WINDOW) %>%
+    transmute(date = alloc_date, events_per_offer = aoos_rate, code = this_bucket)
+}) %>%
+  filter(date >= SECTION15_PLOT_START_DATE, date <= PLOT_END_DATE) %>%
+  mutate(code = factor(code, levels = kidney_code_buckets))
+
+p_kidney_code_rate <- ggplot(kidney_code_rate_df, aes(x = date, y = events_per_offer, color = code)) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(labels = scales::comma_format(accuracy = 0.01), limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3.6, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Kidney: Non-AOOS Bypass Rate by Refusal Code",
+    subtitle = "90-day rolling window -- top 3 codes individually, rest combined as \"Other\"",
+    x = NULL, y = "Mean per accepted offer", color = "Refusal code"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    legend.position = "bottom"
+  )
+
+ggsave(file.path(data_dir, "kidney_nonaoos_by_code.png"), p_kidney_code_rate, width = 12, height = 7, dpi = 300)
+print(p_kidney_code_rate)
+
+p_kidney_code_rate_other_only <- ggplot(
+  kidney_code_rate_df %>% filter(code == "Other"),
+  aes(x = date, y = events_per_offer)
+) +
+  geom_line(linewidth = 1, color = "#5B8FC7") +
+  scale_y_continuous(labels = scales::comma_format(accuracy = 0.01), limits = c(0, NA)) +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3.6, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Kidney: Non-AOOS Bypass Rate, \"Other\" Codes Only",
+    subtitle = "90-day rolling window -- every non-AOOS code except 850/851/852, combined",
+    x = NULL, y = "Mean per accepted offer"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(plot.title = element_text(face = "bold", size = 16, hjust = 0.5))
+
+ggsave(file.path(data_dir, "kidney_nonaoos_other_only.png"), p_kidney_code_rate_other_only, width = 12, height = 7, dpi = 300)
+print(p_kidney_code_rate_other_only)
+```
+
+
+
+## Section 18: Exploratory -- how deep in the match run do non-AOOS bypasses happen (Kidney only)
+
+
+
+```{r kidney-bypass-depth}
+
+build_bypass_rows_by_test <- function(accepted_df, refusal_map_df, code_test) {
+  accepted_df %>%
+    select(MATCH_ID, PTR_ORG_PLACED, accepted_seq = PTR_SEQUENCE_NUM, MATCH_SUBMIT_DT) %>%
+    inner_join(refusal_map_df, by = "MATCH_ID", relationship = "many-to-many") %>%
+    filter(
+      PTR_SEQUENCE_NUM < accepted_seq,
+      !(PTR_PRIME_OPO_REFUSAL_ID %in% SYSTEM_GENERATED_CODES),
+      code_test(PTR_PRIME_OPO_REFUSAL_ID, PTR_OFFER_ACPT)
+    ) %>%
+    mutate(alloc_date = as.Date(MATCH_SUBMIT_DT))
+}
+
+kidney_notaoos_rows <- build_bypass_rows_by_test(
+  kidney_accepted, kidney_refusal_map,
+  function(code, offer_acpt) offer_acpt == "B" & !(code %in% AOOS_BYPASS_CODES)
+)
+
+rolling_median_seq <- function(df, date_range, window = CHECK_WINDOW, min_n = MIN_N_PER_ROLLING_WINDOW) {
+  map_dfr(date_range, function(d) {
+    window_start <- d - window + 1
+    window_rows <- df %>% filter(alloc_date >= window_start, alloc_date <= d)
+    tibble(date = d, n = nrow(window_rows), median_seq = median(window_rows$PTR_SEQUENCE_NUM))
+  })
+}
+
+kidney_depth_date_range <- seq(
+  as.Date(paste0(min(as.integer(kidney_years)), "-01-01")),
+  max(kidney_notaoos_rows$alloc_date, na.rm = TRUE),
+  by = "day"
+)
+
+kidney_notaoos_median_seq_df <- rolling_median_seq(kidney_notaoos_rows, kidney_depth_date_range) %>%
+  filter(n >= MIN_N_PER_ROLLING_WINDOW, date >= SECTION15_PLOT_START_DATE, date <= PLOT_END_DATE)
+
+p_kidney_notaoos_median_seq <- ggplot(kidney_notaoos_median_seq_df, aes(x = date, y = median_seq)) +
+  geom_line(linewidth = 1, color = "#5B8FC7") +
+  geom_vline(xintercept = cutpoint, linetype = "dashed", color = "#1A1A1A", linewidth = 0.7) +
+  annotate("text", x = cutpoint, y = Inf, label = "OPTN memo", vjust = 1.4, hjust = -0.05,
+           size = 3.6, color = "#1A1A1A", fontface = "bold") +
+  labs(
+    title = "Kidney: Median Sequence Number at Non-AOOS Bypass",
+    subtitle = "90-day rolling median",
+    x = NULL, y = "Median PTR_SEQUENCE_NUM at bypass"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(plot.title = element_text(face = "bold", size = 16, hjust = 0.5))
+
+ggsave(file.path(data_dir, "kidney_nonaoos_bypass_depth_90day_rolling.png"), p_kidney_notaoos_median_seq, width = 12, height = 7, dpi = 300)
+print(p_kidney_notaoos_median_seq)
+```
+
+```{r}
+```
